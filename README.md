@@ -1,10 +1,18 @@
-# Postino 1.2.0 for Rateyourmusic
+# Postino 1.2.1 for Rateyourmusic
 
 **Postino** is a userscript that takes a release from **Discogs**, **Bandcamp**, **Beatport**, **MusicBrainz**, **Apple Music** or **Deezer** and fills in the **Rateyourmusic "Add Release" form** for you, following the Rym wiki.
 
 It never submits anything by itself: you check the form, press Preview and submit. You always have the last word.
 
 ---
+
+## What's new in 1.2.1
+
+- **One button**: paste the link of the release in the Rym panel and press **Fill form**. The button on the source pages is gone.
+- **Clean panel** at every reload: no data or warnings from the previous record.
+- **Discogs** works even when its API refuses the request: the data comes from the release page, or from a personal token you add once.
+- **"File under" with an alternative name** (`[Artist123,Name]`): the tracklist is linked too.
+- **Fixes**: several people in one credit name now get one line each; acronyms like `JGL` stay in capitals; "The" inside names; old date and country of the page cleared; the Apple Music label from the ℗ line is only a suggestion; 3 different songs with no focal track are an EP; label names written in lowercase keep their styling in the title.
 
 ## What's new in 1.2.0
 
@@ -75,7 +83,7 @@ Uncertain choices are never applied by themselves: they appear as buttons, and y
 
 ## Source extras
 
-- **Discogs**: masters too (the main release is used); aliases and real name of the artist, so no false "another artist's page" warning.
+- **Discogs**: masters too (the main release is used); aliases and real name of the artist, so no false "another artist's page" warning; the release page is read too, for the track artists the API misses, and it is used on its own when the API refuses.
 - **Bandcamp**: release or publish date, pre-orders, physical editions on sale (one click turns the release into a physical issue), label pages with `Artist - Title` in the page title.
 - **Beatport**: versions in the titles, remixers in the credits, `DAV (Croatia)` tags cleaned up.
 - **MusicBrainz**: works and composers, movements grouped under their work, formats and positions.
@@ -98,15 +106,17 @@ An Italian version is also available: [`postino.it.user.js`](postino.it.user.js)
 
 ## How to use
 
-1. Open a release on **Discogs**, **Beatport**, **MusicBrainz**, **Apple Music** or **Deezer**, or an album on **Bandcamp**, and press the red **→ Rym** button (bottom right).
-   Or paste the link of the release in the **Import from link** field of the Rym panel.
-2. Open the **Add Release** page of the artist on Rym. If it is already open, the panel updates by itself.
-3. Press **Fill form**.
-4. Use the buttons you need, check everything, then press **Preview** and submit.
+1. Open the **Add Release** page of the artist on Rym.
+2. Paste the link of the release (**Discogs**, **Bandcamp**, **Beatport**, **MusicBrainz**, **Apple Music** or **Deezer**) in the Postino panel and press **Fill form**.
+3. Use the buttons you need, check everything, then press **Preview** and submit.
+
+Every time you reload the page the panel starts clean.
+
+If Discogs refuses the request and its release page cannot be read either, Postino asks once for a **personal token**: create it for free at *discogs.com → Settings → Developers → Generate new token* and paste it. It stays saved in Tampermonkey.
 
 Panel options (they only prepare the data: press **Fill form** to apply them):
 
-- **Caps – title / tracklist**: Auto, English, Other language, As on source (for the official stylings the wiki allows).
+- **Caps – title / Tracklist**: Auto, English, Other language, As on source (for the official stylings the wiki allows).
 - **Import track times** (vinyl only): Rym wants track times on vinyl only if they are printed on the record.
 
 ## Known limits
@@ -117,10 +127,11 @@ Panel options (they only prepare the data: press **Fill form** to apply them):
 - **Discogs is a secondary source** for Rym: always check the data against your copy.
 - **Bandcamp**: only `*.bandcamp.com` pages are supported, not artists with their own domain.
 - **Beatport, Apple Music and Deezer** often host digital reissues of older records: check the dates.
+- **Apple Music** gives no label: the name on the ℗ line is only suggested, because it is often the rights owner, not the label.
 
 ## Privacy
 
-The script only reads the release from the source (the Discogs API or the release page). The data is saved in Tampermonkey on your computer, and only used to fill in the Rym form. Nothing is sent anywhere else.
+The script only reads the release from the source (the Discogs API or the release page). The optional Discogs token is saved only in Tampermonkey and sent only to Discogs. The data is saved in Tampermonkey on your computer, and only used to fill in the Rym form. Nothing is sent anywhere else.
 
 ## Feedback
 
