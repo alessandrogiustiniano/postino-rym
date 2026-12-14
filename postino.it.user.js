@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Postino
 // @namespace    postino-rym
-// @version      1.2.0
+// @version      1.2.1
 // @description  Porta i dati di una release da Discogs, Bandcamp, Beatport, MusicBrainz, Apple Music o Deezer nel modulo "Add Release" di Rateyourmusic, seguendo le regole di Rym. Non invia nulla: anteprima e invio restano a te.
 // @match        https://rateyourmusic.com/*
 // @grant        GM_xmlhttpRequest
@@ -22,7 +22,7 @@
 // @run-at       document-idle
 // ==/UserScript==
 
-// Postino 1.2.0 — Discogs / Bandcamp / Beatport / MusicBrainz / Apple Music / Deezer → Rateyourmusic
+// Postino 1.2.1 — Discogs / Bandcamp / Beatport / MusicBrainz / Apple Music / Deezer → Rateyourmusic
 // Uso: sulla pagina "Add release" di Rym incolla nel pannello il link della release (Discogs, Bandcamp, Beatport, MusicBrainz, Apple Music, Deezer);
 // poi, sulla pagina "Add release" di Rym, premi "Compila modulo" nel pannello e controlla il modulo.
 
@@ -727,7 +727,7 @@
       source: 'Apple Music', url,
       artist: relArtist, artistSearch: names[0] || '', artistsList: names.map((n, i) => ({ name: n, anv: '', join: i < names.length - 1 ? '&' : '' })),
       title, year: date[1] || '', month: date[2] || '', day: date[3] || '',
-      labels: label ? [{ name: label, catno: '', noCat: false }] : [], selfReleased: !label,
+      labels: label ? [{ name: label, catno: '', noCat: false, fromP: true }] : [], selfReleased: false,
       country: '', formatName: 'File', boxSet: false, various: names.some(isVarious),
       descriptions: tm ? [tm[1].toUpperCase() === 'EP' ? 'EP' : 'Single'] : [], mainDescriptions: tm ? [tm[1].toUpperCase() === 'EP' ? 'EP' : 'Single'] : [],
       formatTexts: [], tracks, credits: [], creditList,
@@ -906,7 +906,21 @@
     // Discogs: API + pagina della release (artisti delle sottotracce che l'API non ha); senza pagina si va avanti con la sola API
     if (h.endsWith('discogs.com') && (m = u.pathname.match(/\/(release|master)\/(\d+)/))) {
       const kind = m[1], id = m[2];
-      if (kind === 'master') return discogsFetch(kind, id, null, done, fail);
+      if (kind === 'master') {
+        // master: prima l'API; se rifiuta, la pagina del master dà la release principale, poi si legge la sua pagina
+        return discogsFetch(kind, id, null, done, (why) => {
+          GM_xmlhttpRequest({
+            method: 'GET', url: 'https://www.discogs.com/master/' + id,
+            onload: (r) => {
+              const h = r.status === 200 ? r.responseText : '';
+              const mm = h.match(/mainRelease[^}]{0,80}?Release:\{\\?"discogsId\\?":(\d+)/) || h.match(/href="\/release\/(\d+)/);
+              if (!mm) return fail(why);
+              importFromLink('https://www.discogs.com/release/' + mm[1], done, fail);
+            },
+            onerror: () => fail(why)
+          });
+        });
+      }
       return GM_xmlhttpRequest({
         method: 'GET', url: 'https://www.discogs.com/release/' + id,
         onload: (r) => { let doc = null; try { if (r.status === 200) doc = new DOMParser().parseFromString(r.responseText, 'text/html'); } catch (e) { doc = null; } discogsFetch(kind, id, doc && doc.getElementById('dsdata') ? doc : null, done, fail); },
@@ -967,7 +981,7 @@
     const str = (v) => (v == null ? '' : String(v));
     const arr = (v) => (Array.isArray(v) ? v : []);
     ['descriptions', 'formatTexts', 'vinylTexts', 'credits', 'genres', 'styles', 'performers', 'featured', 'compilers'].forEach((k) => { o[k] = arr(o[k]).filter((x) => typeof x === 'string'); });
-    o.labels = arr(o.labels).filter((l) => l && typeof l === 'object').map((l) => ({ name: str(l.name), catno: str(l.catno), noCat: !!l.noCat }));
+    o.labels = arr(o.labels).filter((l) => l && typeof l === 'object').map((l) => ({ name: str(l.name), catno: str(l.catno), noCat: !!l.noCat, fromP: !!l.fromP }));
     o.tracks = arr(o.tracks).filter((t) => t && typeof t === 'object').map((t) => Object.assign({}, t, { pos: str(t.pos), title: str(t.title), dur: str(t.dur), artist: str(t.artist) }));
     ['title', 'artist', 'artistSearch', 'year', 'month', 'day', 'country', 'formatName', 'url', 'notes',
       'relDate', 'pubDate', 'artUrl', 'embed', 'labelLocation', 'oldDate'].forEach((k) => { o[k] = str(o[k]); });
@@ -1270,6 +1284,8 @@
       return { type: 'e', reason: size + ' non LP, ' + n + ' tracce, ' + mins, sure: false };
     }
     if (n <= 3) {
+      // 3 brani diversi, nessuno col titolo del disco e almeno 15 minuti: manca un brano principale -> EP (Release types §4)
+      if (n === 3 && bases.size === 3 && !bases.has(genericTitle(D.title || '').toLowerCase()) && sum >= 15 * 60 && !long) return { type: 'e', reason: say('3 brani diversi senza brano principale, ', '3 different songs with no focal track, ') + mins, sure: false };
       if (long) return { type: 's', reason: n + ' tracce ma ' + mins, sure: false };
       return { type: 'i', reason: n + ' tracce, ' + mins, sure: false };
     }
@@ -1502,7 +1518,8 @@
     if (L === L.toLowerCase() || L === L.toUpperCase()) return n;
     const out = capEN(n, []).text.split(/(\s+)/);
     const src = n.split(/(\s+)/);
-    return out.map((w, i) => (src[i] === 'The' ? 'The' : w)).join('');
+    // "The" maiuscolo solo a inizio nome o dopo "and"/"&" ("Nick Cave and The Bad Seeds", non "Sounds of The Suburbs")
+    return out.map((w, i) => (src[i] === 'The' && (i === 0 || /^(and|&|und|et|y)$/i.test(src[i - 2] || '')) ? 'The' : w)).join('');
   }
   // tedesco (wiki "Non-English capitalization" §5.5): maiuscola alla prima parola di ogni sezione e ai sostantivi riconoscibili (dopo articoli, possessivi, "'s", aggettivi in -isch; suffissi -ung, -heit…); il resto come sulla fonte
   const DE_ART = new Set("der die das den dem des ein eine einen einem einer eines mein meine meinen meinem meiner dein deine deinen deinem sein seine seinen seinem ihr ihre ihren ihrem unser unsere unseren euer eure kein keine keinen keinem jeder jede jedes jeden dieser diese dieses diesen alle zum zur im am vom beim ins de dat en up'n".split(' '));
@@ -2407,7 +2424,7 @@
     // nomi da proteggere: artista e, se di più parole, nomi presenti nei crediti e negli artisti delle tracce
     const multi = (n) => /\S\s+\S/.test(n || '');
     const protect = [...new Set([D.artist, D.artistSearch].concat((D.artistsList || []).map((a) => a.name), (D.creditList || []).map((c) => c.name).filter(multi),
-      (D.tracks || []).flatMap((t) => t.artists || []).map(clean).filter(multi)).filter(Boolean))].sort((a, b) => b.length - a.length);
+      (D.tracks || []).flatMap((t) => t.artists || []).map(clean).filter(multi), (D.labels || []).map((l) => clean(l.name).replace(/\s*\(\d+\)$/, ''))).filter(Boolean))].sort((a, b) => b.length - a.length);
     // le righe "CD"/"DVD" restano così
     const rows = res.tracks.filter((t) => !t.mediaRow);
     const Ct = capsState('title'), Cr = capsState('tracks');
@@ -2425,8 +2442,12 @@
     // parole di versione tra parentesi: sempre maiuscole inglesi, anche in un titolo in un'altra lingua
     const VERSION_W = /\b(remix|remixed|mix|dub|edit|re-edit|rework|version|instrumental|original|extended|radio|club|vocal|reprise|live|demo|acoustic|remastered|bonus track|intro|outro|interlude|medley|megamix|vip|acapella|a cappella|single version|album version)\b/i;
     const versionBr = (out) => out.replace(/([(\[])([^()\[\]]+)([)\]])/g, (all, a, inner, b) => (VERSION_W.test(inner) && !/(?!\p{Script=Latin})\p{L}/u.test(inner) ? a + capEN(inner, protect).text + b : all));
-    const fix = (str, C) => {
+    // sigla tutta maiuscola ("JGL", "N.W.O.") in una tracklist che non è tutta maiuscola: resta com'è (wiki §3.3)
+    const someLower = rows.some((t) => !t.header && /\p{Ll}/u.test(t.title || ''));
+    const shortCaps = (x) => someLower && /\p{Lu}/u.test(x) && !/\p{Ll}/u.test(x) && x.trim().split(/\s+/).length <= 2 && x.trim().split(/\s+/).every((w) => w.replace(/[^\p{L}]/gu, '').length <= 5);
+    const fix = (str, C, isTrack) => {
       if (C.hold) return str;
+      if (isTrack && shortCaps(str)) return str;
       const md = capsModeFor(str, C);
       let out = str;
       if (md.m === 'en') { const r = capEN(str, protect); r.flags.forEach((f) => flags.add(f)); out = r.text; }
@@ -2440,7 +2461,7 @@
       return out;
     };
     res.title = fix(res.title, Ct);
-    rows.forEach((t) => { t.title = fix(t.title, Cr); });
+    rows.forEach((t) => { t.title = fix(t.title, Cr, !t.header); });
     if (count.en) res.log.push(say('Capitalizzazione inglese Rym: ', 'Rym English capitalization: ') + count.en + say(' titoli', ' titles'));
     if (count.sent) res.log.push(say('Solo iniziale maiuscola (titoli non inglesi): ', 'First letter only (non-English titles): ') + count.sent + say(' titoli', ' titles'));
     if (count.de) res.log.push(say('Tedesco, sostantivi maiuscoli: ', 'German, capitalized nouns: ') + count.de + say(' titoli (controlla i nomi propri)', ' titles (check proper names)'));
@@ -2557,7 +2578,7 @@
     if (!list.length) return D.artist;
     let out = '';
     list.forEach((a, i) => {
-      out += a.anv || a.name;
+      out += capName(a.anv || a.name);
       if (i === list.length - 1) return;
       const j = (a.join || '').trim();
       if (/^(feat\.?|featuring|ft\.?)$/i.test(j)) out += ' featuring ';
@@ -2986,12 +3007,14 @@
 
   // Split e collab: quando un artista compare in "File under", nella tracklist "Nome - Titolo" diventa "[ArtistNNN] - Titolo"
   const nameKey = (x) => String(x || '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/\s*(&|\band\b|\+)\s*/g, ' & ').replace(/\s+/g, ' ').trim();
+  // anche "[ArtistNNN,Nome alternativo]": si confronta sia il nome Rym sia quello alternativo
   function filedArtists() {
     return [...document.querySelectorAll('#filed_under_performerx li')].map((li) => {
-      const code = ((li.querySelector('input[type=text]') || {}).value || '').trim();
+      const raw = ((li.querySelector('input[type=text]') || {}).value || '').trim();
+      const m = raw.match(/^\[Artist(\d+)(?:,([^\]]+))?\]$/);
       const a = li.querySelector('.filed_under_artist_preview a, .filed_under_artist_preview');
-      return { code, name: a ? a.textContent.trim() : '' };
-    }).filter((x) => /^\[Artist\d+\]$/.test(x.code) && x.name);
+      return m ? { code: '[Artist' + m[1] + ']', name: a ? a.textContent.trim() : '', alt: (m[2] || '').trim() } : null;
+    }).filter((x) => x && (x.name || x.alt));
   }
   function linkTrackArtists() {
     const fa = filedArtists();
@@ -3002,15 +3025,18 @@
       const m = String(title || '').match(/^(.+?)\s+-\s+(.+)$/);
       if (!m) return title;
       let hit = false;
-      const whole = fa.find((x) => nameKey(x.name) === nameKey(m[1])) || fa.find((x) => looseKey(x.name) === looseKey(m[1]));
+      const names = (x) => [x.name, x.alt].filter(Boolean);
+      const findA = (p) => fa.find((x) => names(x).some((n) => nameKey(n) === nameKey(p))) || fa.find((x) => names(x).some((n) => looseKey(n) === looseKey(p)));
+      const whole = findA(m[1]);
       const parts = whole ? [m[1]] : m[1].split(SEP);
       const out = parts.map((p, i) => {
         if (i % 2 || isCodeTok(p) || !p.trim()) return p;
-        const f = fa.find((x) => nameKey(x.name) === nameKey(p)) || fa.find((x) => looseKey(x.name) === looseKey(p));
+        const f = findA(p);
         if (!f) return p;
         hit = true;
         const lead = p.match(/^\s*/)[0], trail = p.match(/\s*$/)[0];
-        return lead + codeFor(f.code, p, f.name) + trail;
+        // con un nome alternativo nel file under si scrive sempre il nome stampato: "[ArtistNNN,Nome]"
+        return lead + (f.alt && (!f.name || nameKey(p) !== nameKey(f.name)) ? f.code.replace(/\]$/, ',' + p.trim() + ']') : codeFor(f.code, p, f.name)) + trail;
       }).join('');
       if (!hit) return title;
       n++;
@@ -3256,7 +3282,7 @@
     const actions = [];
     const act = (label, run, color, once) => actions.push({ label, run, color, once });
     // pulsanti di ricerca: spariscono dopo il clic, per non affollare il pannello nei V/A lunghi
-    const find = (label, who) => act(label, () => searchPerformer(who), '#2a6fdb', true);
+    const find = (label, who) => act(label.split(who).join(capName(who)), () => searchPerformer(who), '#2a6fdb', true);
     const primary = !$('#parent_id') || $('#parent_id').value === '0';
 
     const other = artistMismatch();
@@ -3408,7 +3434,11 @@
     }
     if (setSelect('year', year)) { const dd = [year, D.month, D.day].filter(Boolean).join('-'); log.push(say('Data: ', 'Date: ') + dd); sum.push(dd); }
     else { if (!(digital && D.year) && !(SRC === 'Bandcamp' && D.pubDate && (D.oldDate || D.lateUpload))) todo.push(say('Data mancante', 'Date missing')); }
-    if (year) { setSelect('month', D.month); setSelect('day', D.day); }
+    // mese e giorno sempre come la fonte: se mancano, il campo torna vuoto (niente valori vecchi della pagina)
+    const blankSel = (id) => { const el = document.getElementById(id); if (el && el.selectedIndex !== 0) { el.selectedIndex = 0; el.dispatchEvent(new Event('change', { bubbles: true })); } };
+    if (year) { if (!setSelect('month', D.month)) blankSel('month'); if (!setSelect('day', D.day)) blankSel('day'); }
+    // digitale: Rym non vuole il paese, si svuota anche se la pagina ne aveva uno
+    if (digital && $('#countries') && $('#countries').value) clearVal($('#countries'));
     // Discogs a volte usa l'anno del © come data: Rym non lo accetta (wiki "Add release information" §6)
     const cYears = [...(D.notes || '').matchAll(/[©℗]\s*(?:copyright\s*)?((?:19|20)\d\d)/gi)].map((m) => m[1]);
     if (year && !D.month && cYears.includes(year)) warn.push(say('Solo l\'anno, uguale a quello del ©/℗: potrebbe essere la data di copyright, non di uscita. Verifica.', 'Year only, the same as the ©/℗ year: it may be the copyright date, not the release date. Check it.'));
@@ -3463,7 +3493,14 @@
     if (pick.skipped.length) log.push(say('Etichette saltate (gruppo o distributore; Rym vuole la più specifica): ', 'Labels skipped (group or distributor; Rym wants the most specific one): ') + pick.skipped.join(', '));
     const noLabel = (lab && /^not on label/i.test(lab.name)) || (!lab && D.selfReleased);
     const labelSearch = noLabel ? 'No Label' : (lab ? lab.name : '');
-    if (labelSearch) {
+    // Apple Music: la riga ℗ dice chi ha i diritti, non sempre l'etichetta -> solo un pulsante
+    if (labelSearch && lab && lab.fromP) {
+      act(say('Etichetta? ', 'Label? ') + labelSearch + say(' (dalla riga ℗, verifica)', ' (from the ℗ line, check it)'), () => {
+        setVal($('#searchterm'), labelSearch);
+        const lf0 = $('#labellist');
+        if (lf0) lf0.src = '/go/search?searchtype=b&searchterm=' + encodeURIComponent(labelSearch);
+      }, '#2a6fdb');
+    } else if (labelSearch) {
       setVal($('#searchterm'), labelSearch);
       const lf = $('#labellist'); // stessa URL usata da searchLabels() di Rym
       if (lf) lf.src = '/go/search?searchtype=b&searchterm=' + encodeURIComponent(labelSearch);
