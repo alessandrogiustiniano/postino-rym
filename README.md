@@ -1,10 +1,22 @@
-# Postino 1.2.1 for Rateyourmusic
+# Postino 1.2.2 for Rateyourmusic
 
 **Postino** is a userscript that takes a release from **Discogs**, **Bandcamp**, **Beatport**, **MusicBrainz**, **Apple Music** or **Deezer** and fills in the **Rateyourmusic "Add Release" form** for you, following the Rym wiki.
 
 It never submits anything by itself: you check the form, press Preview and submit. You always have the last word.
 
 ---
+
+## What's new in 1.2.2
+
+- **Side names** like "This Side" and "That Side" are not imported any more: they are only used to write `A1, A2, B1` when the source has plain numbers.
+- **Disc titles**: "CD 1: The Album" becomes "The Album", and "Disc One" alone is left out, as the wiki asks.
+- **Titles**: songs called "Silence" or "Blank" are not deleted any more; "Bossa Nova", "Berlin 99" or "(Volume 10)" are not cut; the remix name stays in "Song feat. X (Y Remix)"; "(With You)" stays in the title.
+- **Names** like "Tyler, The Creator" and "Kool & The Gang" are not split into two artists.
+- **Slashes** always have spaces ("Intro / Song"), but not in "24/7" or "AC/DC".
+- **Silent tracks** in a row become a single `[silence]`.
+- **Track times** of cassettes and tapes follow the vinyl rule: only if they are printed.
+- **Credits**: "(prod. by X)" goes in the credits as producer.
+- **Fixes**: "The End", "The A-Team", "80s", "DJ"; "Live in the Moment" or "Take 5" do not tick wrong attributes.
 
 ## What's new in 1.2.1
 
@@ -117,7 +129,7 @@ If Discogs refuses the request and its release page cannot be read either, Posti
 Panel options (they only prepare the data: press **Fill form** to apply them):
 
 - **Caps – title / Tracklist**: Auto, English, Other language, As on source (for the official stylings the wiki allows).
-- **Import track times** (vinyl only): Rym wants track times on vinyl only if they are printed on the record.
+- **Import track times** (vinyl and tape only): Rym wants track times on vinyl and tape only if they are printed on the item or the sleeve.
 
 ## Known limits
 
