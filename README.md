@@ -1,10 +1,20 @@
-# Postino 1.2.2 for Rateyourmusic
+# Postino 1.2.3 for Rateyourmusic
 
 **Postino** is a userscript that takes a release from **Discogs**, **Bandcamp**, **Beatport**, **MusicBrainz**, **Apple Music** or **Deezer** and fills in the **Rateyourmusic "Add Release" form** for you, following the Rym wiki.
 
 It never submits anything by itself: you check the form, press Preview and submit. You always have the last word.
 
 ---
+
+## What's new in 1.2.3
+
+- **Linked artists everywhere**: when you pick an artist with 🔍, type its `[Artist123]` code or add it in "File under", the code goes in every credit line and every track with that name.
+- **Guests**: in `A feat. B - Title` and `A Presents B - Title` only A gets the 🔍. Guests written with "feat." in the track artist are proposed in the credits.
+- **Single or EP**: when the source does not say it, 2-3 songs are a single only if the record is named after one of them. Otherwise it is an EP, and no new title is proposed.
+- **Untitled releases**: the catalog number is proposed as the title, or the artist name when there is no catalog number.
+- **Versions**: `(A ft. B Remix)` gives two remixers, not a guest, and the title stays whole. `(Name Edit)` and `(Name Rework)` go in the credits too.
+- **"Free Download"** and "Name Your Price" are removed from the titles, so the catalog number next to them is found.
+- **Fixes**: "Walking on Sunshine", "The End (Name Remix)"; country tags like `Austin (ro)` on Bandcamp.
 
 ## What's new in 1.2.2
 
@@ -38,7 +48,7 @@ It never submits anything by itself: you check the form, press Preview and submi
 
 ## What it fills in
 
-- **Release type**: album, EP, single, compilation, DJ mix, mixtape, additional release, video, music video... An "EP" stated in the title or by the source wins; club 12"s with 4-6 long tracks stay EPs up to 45 minutes. A split or Various Artists release with one track per artist is an EP, not a single. On Various Artists releases, "Compilation" is used only for previously released material. "Mixed" means DJ mix only when the tracks are by different artists. When the source gives no clear info, the type is an estimate (see **Details**).
+- **Release type**: album, EP, single, compilation, DJ mix, mixtape, additional release, video, music video... An "EP" stated in the title or by the source wins; club 12"s with 4-6 long tracks stay EPs up to 45 minutes. A split or Various Artists release with one track per artist is an EP, not a single. If the source does not say single or EP, a record with 2-3 songs is a single when it is named after one of them, otherwise an EP. On Various Artists releases, "Compilation" is used only for previously released material. "Mixed" means DJ mix only when the tracks are by different artists. When the source gives no clear info, the type is an estimate (see **Details**).
 - **Category**: single artist, split, collaboration or Various Artists (5 or more artists):
   - **split**: every track is by only one of the artists
   - **collaboration**: all tracks are by the artists together, or the tracklist has no names. The script searches the profile of the collaboration (`A & B`) first; if you pick it, the single artists you add after it are set as uncredited
@@ -53,7 +63,7 @@ It never submits anything by itself: you check the form, press Preview and submi
   - title without the names of composers and performers; works by the same composer separated by `;`
   - credited name when the performers are written with "and" / "&" (`Felix` + `Weingartner and The London Symphony Orchestra`)
   - tracklist: works in several movements as headers, a work in one track as `Work: Movements`; a 🔍 on each line opens the Rym work search and replaces the line with `[WorkNNN,title as printed]`
-- **Date, title, format and disc size** (also non-standard sizes). It warns about dates that are impossible for the format and about dates that look like the © year.
+- **Date, title, format and disc size** (also non-standard sizes). Promotional text like "Free Download" is removed from the titles. It warns about dates that are impossible for the format and about dates that look like the © year.
 - **Localized English title** for titles in a non-Latin script, when the source gives a translation.
 - **Label**: the most specific one, skipping label groups and distributors. Beatport's "Label" tag (`Howl Label`) is removed.
 - **Catalog number**: left empty when there is none. A code in the release title (`[UX009] Title`) or repeated in all track titles is moved to the catalog number. Amazon codes, label codes (LC), SPARS codes and barcodes are dropped.
@@ -70,7 +80,7 @@ It never submits anything by itself: you check the form, press Preview and submi
   - untitled tracks as `[untitled]`; rows without audio removed
   - "(Original Mix)", "feat. ..." and the release title repeated in every track are removed
   - `Artist - Title` when the tracks have their own artists, with several artists written `A & B` or `A, B & C`
-  - splits: as soon as you pick an artist in "File under", its name in the tracklist becomes the Rym code; Various Artists: a 🔍 next to each artist searches it and links it in all its tracks. When the Rym name is different from the printed one, the code keeps the printed name (`[Artist1409211,The Willers Brothers]`)
+  - splits: as soon as you pick an artist in "File under", its name in the tracklist becomes the Rym code; Various Artists: a 🔍 next to each artist searches it and links it in all its tracks and credit lines. Guests (`feat.`) and `Presents ...` stay as text. When the Rym name is different from the printed one, the code keeps the printed name (`[Artist1409211,The Willers Brothers]`)
 - **Text**: straight apostrophes and quotes, plain hyphens, round brackets, `Vol. 1`, `RMX` → `Remix`, no invisible or "decorative" characters.
 - **Capitalization**:
   - English rules for English titles (slang like `da` for "the" included), Roman numerals in capitals, `A WAV File`, phrasal verbs (`Keep On`, `Come In`)
@@ -85,12 +95,12 @@ It never submits anything by itself: you check the form, press Preview and submi
 
 Uncertain choices are never applied by themselves: they appear as buttons, and you click only the ones you agree with. Short notes stay in **Details**, closed by default.
 
-- **Credit lines** with the official Rym roles and tracks, featured and guest included. Remixers are taken from `(Name Remix)` titles when the source has no credits; Bandcamp credits written in the text (`mastered by ...`) are read too. Roles that Rym does not have are left out and listed in **Details**. Press 🔍 on a line to search the artist.
+- **Credit lines** with the official Rym roles and tracks, featured and guest included. Remixers and editors are taken from `(Name Remix)` and `(Name Edit)` titles when the source has no credits, guests from `A feat. B` track artists; Bandcamp credits written in the text (`mastered by ...`) are read too. Roles that Rym does not have are left out and listed in **Details**. Press 🔍 on a line to search the artist: the one you pick is linked in the tracklist and in the other lines too.
 - **Credited name** with "featuring" / "with" or a name variation; name prefixes by country (`van`, `von`, `de`...).
 - **Edition name**, only for secondary issues.
 - **Languages** of the lyrics, estimated from the titles.
 - **Packaging** mentioned only in the Discogs notes.
-- **Single title** in the Rym standard (`Track A / Track B`).
+- **Single title** in the Rym standard (`Track A / Track B`), and the catalog number as the title of untitled releases.
 - **Various Artists**: the label classifier fills in by itself as soon as you pick the label.
 
 ## Source extras
