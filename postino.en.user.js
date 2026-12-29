@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Postino
 // @namespace    postino-rym-en
-// @version      1.2.2
+// @version      1.2.3
 // @author       Alessandro Giustiniano
 // @homepageURL  https://github.com/alessandrogiustiniano/postino-rym
 // @description  Brings the data of a Discogs, Bandcamp, Beatport, MusicBrainz, Apple Music or Deezer release into the Rateyourmusic "Add Release" form, following the Rym rules. It never submits anything: preview and submit stay with you.
@@ -24,7 +24,7 @@
 // @run-at       document-idle
 // ==/UserScript==
 
-// Postino 1.2.2 — Discogs / Bandcamp / Beatport / MusicBrainz / Apple Music / Deezer → Rateyourmusic
+// Postino 1.2.3 — Discogs / Bandcamp / Beatport / MusicBrainz / Apple Music / Deezer → Rateyourmusic
 // How to use: on the Rym "Add release" page paste the release link in the panel (Discogs, Bandcamp, Beatport, MusicBrainz, Apple Music, Deezer);
 // then, on the Rym "Add release" page, press "Fill form" in the panel and check the form.
 
@@ -307,13 +307,16 @@
     try { return JSON.parse(el.getAttribute('data-tralbum')); } catch (e) { return null; }
   }
 
+  // "Austin (ro)", "Offset (ECU)", "DAV (Croatia)": the country tells namesakes apart, it is not part of the name
+  const CC = 'UK|GB|US|USA|NL|DE|GER|FR|FRA|IT|ITA|ES|ESP|SP|PT|BR|BRA|AR|ARG|AU|AUS|CA|CAN|JP|JPN|RO|ROU|ECU|EC|CL|CHL|CO|COL|PE|PER|MX|MEX|UY|URU|VE|VEN|BE|BEL|CH|SUI|AT|AUT|PL|POL|CZ|SK|HU|HUN|BG|BUL|RS|SRB|HR|CRO|SI|GR|GRE|TR|TUR|RU|RUS|UA|UKR|BY|GE|GEO|AM|AZ|IL|ISR|IE|IRL|DK|DEN|SE|SWE|NO|NOR|FI|FIN|EE|LV|LT|IS|LU|MD|KR|KOR|CN|IN|IND|ZA|RSA|TN|TUN|MA|MAR|EG|LB|NZ';
+  const noCountry = (n) => { const x = String(n || ''); const m = x.match(/^(.*\S)\s+\(([^()]+)\)$/); return m && (new RegExp('^(?:' + CC + ')$', 'i').test(m[2]) || RYM_COUNTRIES.some((c) => c.toLowerCase() === m[2].toLowerCase())) ? m[1] : x; };
   function normalizeBandcamp(doc, loc) {
     const ld = readJsonLd(doc);
     const tr = readTralbum(doc);
     if (!ld && !tr) throw new Error(say('Dati album non trovati.', 'Album data not found.'));
     const isTrack = loc.pathname.startsWith('/track/');
 
-    const title = (tr?.current?.title || ld?.name || '').trim();
+    const title = stripPromo((tr?.current?.title || ld?.name || '').trim());
     const artist = (tr?.artist || ld?.byArtist?.name || '').trim();
     if (!title || !artist) throw new Error(say('Titolo o artista mancanti.', 'Missing title or artist.'));
 
@@ -372,6 +375,7 @@
     if (tracks.length >= 2 && tracks.filter((t) => !t.artist && SEP_T.test(t.title)).length >= Math.ceil(tracks.length * 0.8)) {
       tracks.forEach((t) => { const m = !t.artist && t.title.match(SEP_T); if (m) { t.artist = m[1].trim(); t.title = m[2].trim(); } });
     }
+    tracks.forEach((t) => { t.artist = noCountry(t.artist); });
     const keyOf = (x) => (x || '').toLowerCase().replace(/\s+/g, ' ').trim();
     tracks.forEach((t) => { t.artists = (t.artist || '').split(/\s*,\s*|\s+&\s+/).map((x) => x.trim()).filter(Boolean); });
     const trackNames = [];
@@ -1046,6 +1050,15 @@
     capsTitle = 'auto'; capsTracks = 'auto';
     durVinyl = false;
     SRC = D.source || 'Discogs';
+    // artist written in a single field ("A feat. B", Bandcamp): A is searched, B goes in the credits
+    if (!D.artistsList.length && D.artist && !D.various && !isVarious(D.artist)) {
+      const L = splitLead(D.artist);
+      if (L.kind === 'feat') {
+        const g = splitNames(L.rest);
+        D.artistsList = [{ name: L.lead.trim(), anv: '', join: 'feat.', various: false }].concat(g.map((n, i) => ({ name: n, anv: '', join: i < g.length - 1 ? '&' : '', various: false })));
+        D.artistSearch = L.lead.trim();
+      }
+    }
     return true;
   }
 
@@ -1161,7 +1174,7 @@
     if (PERF.live.test(x)) return true;
     return !!m && !verb(m[2]) && !/^(we|i|you|they|to|people|who|where|how|not|can't|cannot|don't|that|let|love|gotta|must|i'll|we'll|still)$/i.test((m[1] || '').replace(/[’]/g, "'"));
   }
-  // "Additional release" content (§1.2.2): [regex, id, name]
+  // "Additional release" content (§1.2.3): [regex, id, name]
   const ADDITIONAL = [
     [/\binstrumentals?\b/i, 127, 'Instrumental'],
     [/a\s?capp?ella/i, 124, 'A capella'],
@@ -1263,7 +1276,18 @@
   // Returns { type, reason, sure }: "sure" = declared by the source, otherwise an estimate
   // descriptions of the main medium: a bonus 7" or an included sampler do not change type and size
   const mainDesc = () => (D.source === 'Discogs' && (D.mainDescriptions || []).length ? D.mainDescriptions : (D.descriptions || []));
-  function guessType(fmt, size) {
+  // is the record named after a track (or after the list of the tracks, "A / B")? versions and brackets do not count
+  function namedAfterTrack(title, tracks) {
+    const strip = (x) => genericTitle(String(x || '')).replace(/\s+(?:the\s+)?(?:remix(?:es|ed)?|mixes|versions)$/i, '').replace(/(\s*[(\[][^)\]]*[)\]])+\s*$/, '');
+    const key = (x) => looseKey(strip(x)) || nameKey(strip(x));
+    const names = (tracks || []).filter((t) => !t.header).map((t) => key(t.plain || t.title)).filter(Boolean);
+    const whole = key(title);
+    if (whole && names.includes(whole)) return true;
+    const parts = String(title || '').split(/\s*(?:\/|;|,|&|\+|\band\b)\s*/i).map(key).filter(Boolean);
+    return parts.length >= 2 && parts.every((p) => names.includes(p));
+  }
+  const UNTITLED = /^[\[(]?\s*untitled\s*[\])]?$/i;
+  function guessType(fmt, size, T) {
     const desc = mainDesc();
     const tracks = (D.tracks || []).filter((t) => !t.header); // work headers are not tracks
     const n = tracks.length;
@@ -1308,12 +1332,21 @@
       return { type: 's', reason: 'no tracklist', sure: false, unknown: true };
     }
     const bases = new Set(tracks.map((t) => genericTitle(t.title).toLowerCase()));
+    // the source says neither Single nor EP: 2-3 songs are a single if the record is named after one of them, otherwise an EP
+    const relTitle = (T && T.title) || D.title || '';
+    const few = (why) => {
+      const sg = (r) => ({ type: 'i', reason: why + r, sure: false });
+      if (n < 2) return sg('');
+      if (UNTITLED.test(relTitle) || (D.various && isVarious(relTitle))) return n === 2 ? sg('') : { type: 'e', reason: why + say(', disco senza titolo', ', untitled record'), sure: false };
+      return namedAfterTrack(relTitle, T ? T.tracks : D.tracks) ? sg(say(', il disco ha il nome di una traccia', ', named after a track'))
+        : { type: 'e', reason: why + say(', il titolo del disco non è quello di una traccia', ', the record is not named after a track'), sure: false };
+    };
     // repeated "Untitled" does not mean "versions of the same track"
     const untitledAll = tracks.every((t) => /^[\[(]?\s*untitled\s*[\])]?$/i.test((t.title || '').trim()));
     if (n >= 2 && bases.size === 1 && !untitledAll) return { type: 'i', reason: n + ' versions of the same track', sure: false };
     // split or V/A with one track per artist: there is no focal track -> EP, not single (user request)
     {
-      const ta = tracks.map((t) => ((t.artists || []).length ? t.artists : t.artist ? [t.artist] : []).map(norm).join('|'));
+      const ta = tracks.map((t) => mainArtists(t).map(norm).join('|'));
       if (n >= 2 && n <= 7 && !long && (RMx.mode === 'split' || RMx.mode === 'va' || D.various) && ta.every(Boolean) && new Set(ta).size === n && !desc.includes('Single')) {
         return { type: 'e', reason: say('split/V/A, un brano per artista', 'split/V/A, one track per artist'), sure: false };
       }
@@ -1321,16 +1354,14 @@
     // 7"/10"/12" vinyl that Discogs does not mark as LP: up to 3 tracks single; 4 to 6 EP,
     // unless the total length is over 30 minutes (album). Club 12"s often run over the 28 minutes of an album.
     if (fmt === 95 && ['7"', '10"', '12"'].includes(size) && !desc.includes('LP') && n <= 6) {
-      if (n <= 3) return { type: 'i', reason: size + ' non-LP, ' + n + ' tracks, ' + mins, sure: false };
+      if (n <= 3) return few(size + ' non-LP, ' + n + ' tracks, ' + mins);
       // EPs can run 40 minutes or more (wiki "Release types" §2): album only past 45
       if (sum > 45 * 60) return { type: 's', reason: size + ' non-LP, ' + n + ' tracks but ' + mins, sure: false };
       return { type: 'e', reason: size + ' non-LP, ' + n + ' tracks, ' + mins, sure: false };
     }
     if (n <= 3) {
-      // 3 different songs, none named like the record and at least 15 minutes: there is no focal track -> EP (Release types §4)
-      if (n === 3 && bases.size === 3 && !bases.has(genericTitle(D.title || '').toLowerCase()) && sum >= 15 * 60 && !long) return { type: 'e', reason: say('3 brani diversi senza brano principale, ', '3 different songs with no focal track, ') + mins, sure: false };
       if (long) return { type: 's', reason: n + ' tracks but ' + mins, sure: false };
-      return { type: 'i', reason: n + ' tracks, ' + mins, sure: false };
+      return few(n + ' tracks, ' + mins);
     }
     if (size === '7"' && n <= 4) return { type: 'e', reason: '7" with ' + n + ' tracks', sure: false };
     if (n <= 7) {
@@ -1343,7 +1374,7 @@
   }
 
   // Rym standard title for physical singles (wiki "Release types" §4.1-4.2)
-  function singleTitle(tracks) {
+  function singleTitle(tracks, title) {
     const list = (tracks || []).filter((t) => !t.header);
     // title without the trailing brackets: "As Long As It's Groovy (Shortly)" -> "As Long As It's Groovy"
     const base = (t) => (t || '').replace(/(\s*[(\[][^)\]]*[)\]])+\s*$/, '').trim();
@@ -1358,8 +1389,10 @@
       if (g && !seen.has(g.toLowerCase())) seen.set(g.toLowerCase(), g);
     });
     const names = [...seen.values()];
-    if (!names.length) return '';
-    return TWO_SIDED.includes(D.formatName) ? names.join(' / ') : names[0];
+    if (!names.length || names.every((x) => UNTITLED.test(x))) return '';
+    if (TWO_SIDED.includes(D.formatName)) return names.join(' / ');
+    // one side: only the main track, i.e. the one the record is named after (else the first one)
+    return names.find((x) => namedAfterTrack(title, [{ title: x }])) || names[0];
   }
 
 
@@ -1461,7 +1494,10 @@
       if (prev != null && /^(on|in|by)$/.test(pk) && PHRASAL.test(tokens[prev].replace(/[^\p{L}']/gu, ''))) {
         const nx = tokens[words[words.indexOf(i) + 1]] || '';
         const prep = /^(walk|walks|walkin'?|walking|walked|run|runs|running|ran|stop|stops|stopped|roll|rolls|rollin'?|rolling|rolled|pass|passes|passing|passed|stand|stands|standing|stood|drop|drops|dropped|sink|sinks|sank|lean|leans|leaning|leaned|hang|hangs|hanging|hung)$/i.test(tokens[prev].replace(/[^\p{L}']/gu, '')) && /^(the|a|an|my|your|his|her|our|their|this|that|me|you|him|us|them|it)$/i.test(nx.replace(/[^\p{L}]/gu, ''));
-        if (!prep) return capWord(t, true, i === last, mode, []);
+        // "Walking on Sunshine", "Running on Empty": with these verbs "on/in/by" is almost always a preposition; adverb only at the end or before another particle ("Walk On By")
+        const moves = /^(walk|walks|walkin'?|walking|walked|run|runs|running|ran|stand|stands|standing|stood|lean|leans|leaning|leaned|stop|stops|stopped|sink|sinks|sinking|sank)$/i.test(tokens[prev].replace(/[^\p{L}']/gu, ''));
+        const adv = !nx || /^(by|home|over|through|down|up|out|and|&|or)$/i.test(nx.replace(/[^\p{L}&]/gu, ''));
+        if (!prep && (!moves || adv)) return capWord(t, true, i === last, mode, []);
       }
       return capWord(t, i === first, i === last, mode, flags);
     }).join('');
@@ -1569,7 +1605,7 @@
     const out = capEN(n, []).text.split(/(\s+)/);
     const src = n.split(/(\s+)/);
     // "The" capitalized only at the start of a name or after "and"/"&" ("Nick Cave and The Bad Seeds", not "Sounds of The Suburbs")
-    return out.map((w, i) => (src[i] === 'The' && (i === 0 || /^(and|&|und|et|y)$|,$/i.test(src[i - 2] || '')) ? 'The' : w)).join('');
+    return out.map((w, i) => (src[i] === 'The' && (i === 0 || /^(and|&|und|et|y)$|,$/i.test(src[i - 2] || '')) ? 'The' : /^['’]?N['’]?$/.test(src[i] || '') ? src[i] : w)).join(''); // "Guns N' Roses"
   }
   // German (wiki "Non-English capitalization" §5.5): capital on the first word of each section and on recognisable nouns (after articles, possessives, "'s", -isch adjectives; -ung, -heit… suffixes); the rest as on the source
   const DE_ART = new Set("der die das den dem des ein eine einen einem einer eines mein meine meinen meinem meiner dein deine deinen deinem sein seine seinen seinem ihr ihre ihren ihrem unser unsere unseren euer eure kein keine keinen keinem jeder jede jedes jeden dieser diese dieses diesen alle zum zur im am vom beim ins de dat en up'n".split(' '));
@@ -1877,7 +1913,7 @@
     const liveShare = isSingle ? (isLiveTitle(focal) ? 1 : 0) : (n ? tracks.filter((t) => isLiveTitle(t.title)).length / n : 0);
     const liveTitle = isLiveTitle(title);
     const liveNotes = /recorded live\b|live recording/i.test(notes) && !/live (in|at) (the )?studio|live in studio/i.test(notes);
-    // Live only with more than 50% of the tracks; title or notes alone = to check (wiki "Release attributes" §1.2.2)
+    // Live only with more than 50% of the tracks; title or notes alone = to check (wiki "Release attributes" §1.2.3)
     if (!out.some((a) => a[0] === 131) && liveShare <= 0.5 && (liveTitle || liveNotes)) liveHint = liveTitle ? say('titolo', 'title') : say('note della release', 'release notes');
     if (!out.some((a) => a[0] === 131) && liveShare > 0.5) {
       out.push([5, 'Live', pct(liveShare)]);
@@ -2267,7 +2303,7 @@
     if (hostK.length && fileUnder.some((n) => !hostK.includes(norm(n)))) for (let i = fileUnder.length - 1; i >= 0; i--) if (hostK.includes(norm(fileUnder[i]))) fileUnder.splice(i, 1);
     const distinct = [];
     (D.tracks || []).filter((t) => !t.header).forEach((t) => {
-      const names = (t.artists || []).length ? t.artists : (t.artist && !isVarious(t.artist) ? [t.artist] : []);
+      const names = mainArtists(t);
       names.forEach((n) => { if (n && !isVarious(n) && !distinct.some((x) => norm(x) === norm(n))) distinct.push(n); });
     });
     let mode = 'single';
@@ -2282,7 +2318,7 @@
     else if (fileUnder.length >= 2 && fileUnder.length <= 4) {
       // each track by just one of the artists -> split; all together or no names -> collaboration; mixed or outside artists -> not applicable
       const rel = fileUnder.map(norm);
-      const per = (D.tracks || []).filter((t) => !t.header).map((t) => ((t.artists || []).length ? t.artists : t.artist && !isVarious(t.artist) ? [t.artist] : []).map(norm));
+      const per = (D.tracks || []).filter((t) => !t.header).map((t) => mainArtists(t).map(norm));
       if (per.every((a) => !a.length)) mode = 'collab';
       else if (per.every((a) => a.length === 1 && rel.includes(a[0])) && distinct.length >= 2) mode = 'split';
       else if (per.every((a) => rel.every((r) => a.includes(r)) && a.every((x) => rel.includes(x)))) mode = 'collab';
@@ -2326,6 +2362,32 @@
   }
 
   // several artists: "A & B", "A, B & C" (parts with feat./vs./x stay as they are)
+  // guests and presentations in the artist name: "A feat. B", "A Presents B". The artist is A; the rest stays as text
+  const FEAT_SEP = /(?<![\d\/&,+])\s+(?:feat\.?|ft\.?|featuring)\s+(?=[^\s&,])/i;
+  const PRES_SEP = /\s+(?:pres\.?|presents)\s+(?=[^\s&,])/i;
+  const releaseNames = () => (D ? [].concat((D.artistsList || []).flatMap((a) => [a.name, a.anv]), (D.tracks || []).flatMap((t) => t.artists || []), (D.creditList || []).map((c) => c.name)).filter(Boolean).map(nameKey) : []);
+  function splitLead(str) {
+    const s = String(str || '');
+    // i codici "[Artist123,A feat. B]" non si toccano || codes are left alone
+    const x = s.replace(/\[(?:Artist|Label|Work)\d+[^\]]*\]/gi, (m) => '\u0001'.repeat(m.length));
+    const hit = [['feat', FEAT_SEP], ['pres', PRES_SEP], ['with', /\s+with\s+(?=\S)/i]].map(([kind, re]) => { const m = x.match(re); return m && m.index > 0 ? { kind, i: m.index, n: m[0].length } : null; })
+      .filter(Boolean).sort((a, b) => a.i - b.i)
+      .find((h) => {
+        if (h.kind !== 'with') return true;
+        // "A with B" solo se A e B sono due artisti della release ("Sleeping with Sirens" è un nome solo) || only if A and B are two artists of the release
+        const k = releaseNames(), a = s.slice(0, h.i), b = s.slice(h.i + h.n);
+        return (/\u0001/.test(x.slice(0, h.i)) || k.includes(nameKey(a))) && (/\u0001/.test(x.slice(h.i + h.n)) || splitNames(b).every((n) => k.includes(nameKey(n))));
+      });
+    return hit ? { lead: s.slice(0, hit.i), sep: s.slice(hit.i, hit.i + hit.n), rest: s.slice(hit.i + hit.n), kind: hit.kind } : { lead: s, sep: '', rest: '', kind: '' };
+  }
+  // main artists of a track, without the guests
+  function mainArtists(t) {
+    const list = (t.artists || []).filter((n) => n && !isVarious(n));
+    const own = (n) => { const l = splitLead(n); return l.kind ? l.lead.trim() : n; };
+    if (!list.length) return t.artist && !isVarious(t.artist) ? [own(t.artist)] : [];
+    const L = splitLead(t.artist);
+    return (L.kind ? list.slice(0, Math.max(1, list.length - splitNames(L.rest).length)) : list).map(own);
+  }
   // nomi unici che contengono "," o "&" ("Tyler, The Creator", "Kool & The Gang"): non si dividono || single names with "," or "&": never split
   function hideNames(str) {
     const out = [];
@@ -2347,7 +2409,7 @@
     const keep = [];
     const hidden = String(str || '').replace(/\[(?:Artist|Label|Work)\d+[^\]]*\]/gi, (m) => { keep.push(m); return '\u0001' + (keep.length - 1) + '\u0001'; });
     const out = hidden.split(/(\s+(?:feat\.?|ft\.?|featuring|vs\.?|with|x|pres\.?|presents)\s+)/i).map((seg, i) => {
-      if (i % 2) return seg;
+      if (i % 2) return seg.replace(/\b(feat|ft)(?=\s)/i, '$1.'); // "ft" -> "ft."
       const n = seg.split(/\s*,\s*|\s+&\s+/).map((x) => x.trim()).filter(Boolean).map((x) => (/\u0001/.test(x) ? x : capName(H.show(x))));
       return n.length < 2 ? (n[0] || seg) : n.length === 2 ? n.join(' & ') : n.slice(0, -1).join(', ') + ' & ' + n[n.length - 1];
     }).join('');
@@ -2364,6 +2426,19 @@
     if (/-/.test(c)) return L === L.toUpperCase();
     return br || L === L.toUpperCase() || /^0/.test(n);
   }
+  // "Free Download", "Free DL", "Name Your Price" are not part of the title (unless the title is just that)
+  function stripPromo(str) {
+    const P = '(?:free\\s*(?:download|d\\s*\\/?\\s*l)|name\\s+your\\s+price)\\s*[!*]*';
+    let x = String(str || ''), prev;
+    do {
+      prev = x;
+      x = x.replace(new RegExp('\\s*[\\[(]\\s*[*!]*\\s*' + P + '\\s*[\\])]\\s*[!*]*', 'gi'), ' ')
+        .replace(new RegExp('(?:\\s*[-–—:|/~*]+\\s*|\\s+)' + P + '\\s*$', 'i'), '')
+        .replace(new RegExp('^\\s*[*!]*\\s*' + P + '\\s*[-–—:|/~]+\\s*', 'i'), '').replace(/\s{2,}/g, ' ').trim();
+    } while (x !== prev);
+    x = x.replace(/^[-–—:|/~]+\s+|\s+[-–—:|/~]+$/g, '').trim();
+    return /[\p{L}\p{N}]/u.test(x) && !new RegExp('^' + P + '$', 'i').test(x) ? x : String(str || '');
+  }
   function prepareTexts() {
     const tracks = (D.tracks || []).map((t) => Object.assign({}, t));
     const res = { title: D.title || '', tracks, log: [], warn: [], titleEn: '', featured: [], guests: [], producers: [] };
@@ -2373,6 +2448,13 @@
     const nt = (x) => { const y = normText(x); if (y !== x) fixedText++; return y; };
     res.title = nt(res.title);
     tracks.forEach((t) => { t.title = nt(t.title); });
+    {
+      let promo = 0;
+      const sp = (x) => { const y = stripPromo(x); if (y !== x) promo++; return y; };
+      res.title = sp(res.title);
+      tracks.forEach((t) => { if (!t.header) t.title = sp(t.title); });
+      if (promo) res.log.push(say('Tolto il testo promozionale ("Free Download"): ', 'Promotional text removed ("Free Download"): ') + promo + say(' titoli', ' titles'));
+    }
     // catalog code in the title ("[UX009] Title", "Title (ABC-012)", "UX009 - Title"): out of the title, into the Catalog number
     {
       // "Berlin 99", "Volume 10", "Summer 98" are words, not catalog numbers: with a space it takes a capital code with a leading zero or three digits, or the catalog number of the label
@@ -2456,8 +2538,8 @@
     // Rym does not want "(Original Mix)", "(Original)", "(Original Version)" in titles
     const ORIGINAL = /\s*(?:[(\[]\s*original(?:\s+(?:mix|version))?\s*[)\]]|\s[-–]\s*original(?:\s+(?:mix|version))?)\s*$/i;
     let origCut = 0;
-    tracks.forEach((t) => { if (!t.header && ORIGINAL.test(t.title)) { t.title = t.title.replace(ORIGINAL, ''); origCut++; } });
-    if (ORIGINAL.test(res.title)) res.title = res.title.replace(ORIGINAL, '');
+    tracks.forEach((t) => { if (!t.header && ORIGINAL.test(t.title) && t.title.replace(ORIGINAL, '').trim()) { t.title = t.title.replace(ORIGINAL, ''); origCut++; } });
+    if (ORIGINAL.test(res.title) && res.title.replace(ORIGINAL, '').trim()) res.title = res.title.replace(ORIGINAL, '');
     if (origCut) res.log.push('Removed "(Original Mix)" / "(Original)" from ' + origCut + ' tracks');
     lettersRenumbered = false;
     res.tracks = normPositions(tracks);
@@ -2535,14 +2617,17 @@
       if (/\b(strings?|orchestra|choir|piano|vocals?|lyrics|intro|outro|love|commentary|beats|drums|dub|hook|you|me)\b/i.test(who)) return false;
       return /^\p{Lu}|^\d/u.test(who);
     };
+    // "(A ft. B Remix)": A and B made the version together, they are not guests of the song; the title stays whole
+    const VERSION_END = /\b(?:remix(?:es|ed)?|re-?mix|rmx|re-?edit|edit|re-?work(?:ed)?|dub|mix|version|vip)(?:\s+(?:pt\.?\s*)?\d+)?$/i;
     const takeFeat = (title, pos) => {
-      let x = title.replace(FEAT_BR, (all, who) => { res.featured.push({ who: who.trim(), pos }); return ''; });
-      x = x.replace(FEAT_IN, (all, a, who, b) => { res.featured.push({ who: who.trim(), pos }); return a + b; });
+      let x = title.replace(FEAT_BR, (all, who) => { if (VERSION_END.test(who.trim())) return all; res.featured.push({ who: who.trim(), pos }); return ''; });
+      x = x.replace(FEAT_IN, (all, a, who, b) => { if (VERSION_END.test(who.trim())) return all; res.featured.push({ who: who.trim(), pos }); return a + b; });
       x = x.replace(PROD_BR, (all, who) => { res.producers.push({ who: who.trim(), pos }); return ''; });
       x = x.replace(WITH_BR, (all, who) => { if (!isGuestName(who.trim(), /[(\[]\s*with/.test(all))) return all; res.guests.push({ who: who.trim(), pos }); return ''; });
       const m = x.match(FEAT_END);
       if (m) { res.featured.push({ who: m[1].trim(), pos }); x = x.slice(0, m.index) + x.slice(m.index + m[0].length); }
-      return x.replace(/\s{2,}/g, ' ').trim();
+      x = x.replace(/\s{2,}/g, ' ').trim();
+      return /[\p{L}\p{N}?!]/u.test(x) ? x : title; // mai un titolo vuoto || never an empty title
     };
     res.title = takeFeat(res.title, '');
     res.tracks.forEach((t) => { if (!t.header) t.title = takeFeat(t.title, t.pos); });
@@ -2579,6 +2664,7 @@
     // version words in brackets: always English capitalization, even in a title in another language
     const VERSION_W = /\b(remix|remixed|mix|dub|edit|re-edit|rework|version|instrumental|original|extended|radio|club|vocal|reprise|live|demo|acoustic|remastered|bonus track|intro|outro|interlude|medley|megamix|vip|acapella|a cappella|single version|album version)\b/i;
     const versionBr = (out) => out.replace(/([(\[])([^()\[\]]+)([)\]])/g, (all, a, inner, b) => (VERSION_W.test(inner) && !/(?!\p{Script=Latin})\p{L}/u.test(inner) ? a + capEN(inner, protect).text + b : all));
+    const featLow = (x) => x.replace(/([(\[][^()\[\]]*\s)(feat|ft)\.?(?=\s)/gi, (all, a, f) => a + f.toLowerCase() + '.'); // "(A ft. B Remix)"
     // all-caps acronym ("JGL", "N.W.O.") in a tracklist that is not all caps: it stays as it is (wiki §3.3)
     const someLower = rows.some((t) => !t.header && /\p{Ll}/u.test(t.title || ''));
     // "JGL", "KPO" stay; "THE END", "LOVE", "SUN" are normal words
@@ -2586,6 +2672,13 @@
     const shortCaps = (x) => someLower && /\p{Lu}/u.test(x) && !/\p{Ll}/u.test(x) && x.trim().split(/\s+/).length <= 2 && x.trim().split(/\s+/).every((w) => { const L = w.replace(/[^\p{L}]/gu, '').toLowerCase(); return L.length <= 5 && (/^(\p{L}\.){2,}|^\p{Lu}{1,3}\/\p{Lu}{1,3}$/u.test(w) || !/[aeiouyàèéìòùäöü]/.test(L) || (L.length <= 3 && !Object.values(LANG_SETS).some((S) => S.has(L)) && !COMMON3.has(L))); });
     const fix = (str, C, isTrack) => {
       if (C.hold) return str;
+      if (/^s\/t$/i.test(str)) return 'S/T';
+      // "THE END (Kim Remix)": la parte tutta maiuscola fuori dalle parentesi si sistema da sola || the all-caps part outside the brackets is fixed by itself
+      const cp = str.match(/^([^()\[\]]*\p{Lu}[^()\[\]]*?)(\s*[(\[].*)$/u);
+      if (cp && !/\p{Ll}/u.test(cp[1]) && /\p{Ll}/u.test(cp[2]) && cp[1].replace(/[^\p{L}]/gu, '').length >= 3 && !shortCaps(cp[1])) {
+        const head = fix(cp[1], C, isTrack), all = fix(lower(cp[1]) + cp[2], C, isTrack);
+        if (head.length === cp[1].length) return head + all.slice(cp[1].length);
+      }
       if (isTrack && shortCaps(str)) return str;
       const md = capsModeFor(str, C);
       let out = str;
@@ -2597,7 +2690,7 @@
       if (md.m === 'keep' && str) count.keep++;
       // Latin translation in brackets inside a non-Latin title: English capitalization
       if (scriptOf(str)) out = out.replace(/\(([^()]*)\)/g, (all, inner) => (!hasNonLatin(inner) && /\p{L}/u.test(inner) ? '(' + capEN(inner, protect).text + ')' : all));
-      return out;
+      return featLow(out);
     };
     res.title = fix(res.title, Ct);
     rows.forEach((t) => { t.title = fix(t.title, Cr, !t.header); });
@@ -2673,7 +2766,7 @@
     touched.fields.clear();
     touched.credits.forEach((n) => { try { W.deleteCredit(n); } catch (e) { /* - */ } });
     touched.credits = [];
-    pendingLink = null;
+    pendingLink = null; pendingTrack = null; links.clear();
     clearInterval(vaTimer);
     if (touched.tracks) {
       try { W.goAdvanced(); $('#track_advanced').value = ''; W.goSimple(); } catch (e) { /* ignore */ }
@@ -2963,6 +3056,10 @@
       for (let i = Math.min(a, b); i <= Math.max(a, b); i++) picked.add(i);
     });
     if (!ok || !picked.size) return spec.replace(/\s+to\s+/gi, '-');
+    return trackSpans(picked, rows);
+  }
+  // track indexes -> "1, 2", "1-3", "A1, B2"
+  function trackSpans(picked, rows) {
     const unit = (p) => (String(p).match(/^([A-Z]+|\d+(?=\.))/) || [''])[0];
     const list = [...picked].sort((x, y) => x - y);
     const out = [];
@@ -3008,10 +3105,73 @@
     }
     return out.join(', ');
   }
+  // "(Name Remix)", "(A & B Re-Edit)", "(Edit by X)", "Song - Name Remix": who made the version, and the Rym role
+  const V_KEY = 'remix(?:ed)?|re-?mix|rmx|re-?edit|edit|re-?work(?:ed)?|dub';
+  // parole che descrivono la versione, in coda al nome ("Joe Blow Extended Remix") || words that describe the version, after the name
+  const V_TAIL = /^(?:extended|vocal|vocals|instrumental|radio|club|dub|original|short|full|long|vip|acapp?ella|unreleased|alternate|alternative|alt\.?|special|bonus|mix|edit|re-?edit|version|remix|rework|rmx|reprise|\d+"|(?:19|20)\d\d|['’]\d\d)$/i;
+  // parole comuni che da sole non sono un nome ("Deep Dub", "Late Night Edit") || common words that are not a name by themselves
+  const V_WORDS = new Set(('the a an my your his her our in on of for from to with at and & n official album single maxi short long full extended original main vocal vocals instrumental acapella acappella radio club clubby dub dubby dubbed mix mixes remix remixed edit edited re-edit rework version reprise vip dj live studio demo early final first second third new old classic classical film movie video tv cinema clean dirty explicit uk us usa european euro digital vinyl cd tape cassette lp ep unreleased uncut uncensored promo street underground warehouse bonus special alternate alternative alt secret lost rare private exclusive limited festival party dance dancefloor floor disco house deep acid jazz jazzy funk funky soul soulful latin afro tribal dark light hard soft slow fast late night nite day morning evening afternoon summer winter spring autumn midnight sunset sunrise beach pool space spacey cosmic balearic techno trance ambient garage electro electronic breakbeat breaks break jungle minimal percussion percussive drum drums drumless bass bassline beat beats piano guitar strings string sax synth organ orchestral acoustic electric chill chillout lounge downtempo after hours afterhours warm warmup peak time tool tools super mega ultra big little mini heavy raw rough smooth sexy love summer\'s italian french german spanish english japanese american british berlin detroit chicago london paris milano roma ibiza new york part pt no vol one two three stereo mono clear dream dreamy sleepy').split(' '));
+  function versionNames(who0) {
+    let who = String(who0 || '').replace(/^\s*(?:feat\.?|ft\.?|featuring)\s+/i, '').replace(/^["“]|["”]$/g, '').trim();
+    const known = releaseNames();
+    const cut = (x) => { let w = x.split(/\s+/); while (w.length > 1 && !known.includes(nameKey(w.join(' '))) && V_TAIL.test(w[w.length - 1])) w = w.slice(0, -1); return w.join(' '); };
+    const generic = (x) => { const w = x.toLowerCase().replace(/[^\p{L}\p{N}&\s'-]/gu, '').split(/\s+/).filter(Boolean); return !w.length || w.every((y) => V_WORDS.has(y) || /^\d+$/.test(y) || /^['’]s$/.test(y)); };
+    who = cut(who);
+    // "Joe Blow's Late Night Remix"
+    const ps = who.match(/^(.+?)['’]s\s+(.+)$/);
+    if (ps && generic(ps[2]) && (/\s/.test(ps[1]) || known.includes(nameKey(ps[1])))) who = ps[1];
+    who = who.replace(/['’]s$/i, '');
+    // due o più autori: "A ft. B", "A & B", "A, B & C"; "Kruder & Dorfmeister" (nomi di una parola sola, sconosciuti) resta unito || two or more authors; one-word unknown names stay together
+    const out = [];
+    who.split(/\s+(?:feat\.?|ft\.?|featuring|vs\.?|x(?!\s*[&,+]))\s+/i).forEach((seg) => {
+      const H = hideNames(seg);
+      const p = H.text.split(/\s*,\s*|\s+(?:&|and|\+)\s+/i).map((y) => H.show(y).trim()).filter(Boolean);
+      const keep = p.length < 2 || p.some((y) => /^the\s/i.test(y)) || (p.every((y) => !/\s/.test(y)) && !p.some((y) => known.includes(nameKey(y))));
+      (keep ? [seg.trim()] : p).forEach((y) => { const z = cut(y); const dj = /^(?:dj|mc)\s+\S+/i.test(z) && !/^dj\s+(?:edit|mix|tools?|friendly|only)$/i.test(z); if (z && (known.includes(nameKey(z)) || dj || !generic(z))) out.push(z); });
+    });
+    return out;
+  }
+  function versionAuthors(title, extra) {
+    const x = String(title || '');
+    const song = nameKey(genericTitle(x));
+    const parts = [...x.matchAll(/[(\[]([^()\[\]]+)[)\]]/g)].flatMap((m) => m[1].split(/\s+[-–\/]\s+/)).map((y) => y.trim());
+    const tail = x.match(/\s[-–]\s+([^-–()\[\]]+)$/);
+    if (tail && !parts.length) parts.push(tail[1].trim());
+    const known = releaseNames().concat(extra || []), out = [];
+    parts.forEach((inner) => {
+      const by = inner.match(/^(remix(?:ed)?|re-?edit(?:ed)?|edit(?:ed)?|re-?work(?:ed)?)\s+by\s+(.+)$/i);
+      const m = by ? [by[0], by[2], by[1]] : inner.match(new RegExp('^(.+?)\\s+(' + V_KEY + ')(?:\\s+(?:edit|mix|dub|version|instrumental|extended|reprise|radio|short|long|vocal|[\'’]?\\d+|i{2,3}|iv|(?:pt|part|vol)\\.?\\s*\\d+))*$', 'i'));
+      if (!m) return;
+      versionNames(m[1]).map((y) => y.replace(/(\s(?:&|and)\s)the\b/, '$1The')).forEach((name) => {
+        const k = nameKey(name), isKnown = known.includes(k);
+        // "(Rainfall Dub)": è il nome del brano || it is the name of the song
+        if (!isKnown && song && (song === k || (' ' + song + ' ').includes(' ' + k + ' '))) return;
+        // "(Deep Blue Dub)", "(B. Boy's Shoutin' Dub)": di solito non è una persona; solo nomi già presenti nella release || usually not a person: only names already in the release
+        if (/^dub$/i.test(m[2]) && !isKnown) return;
+        const role = /edit/i.test(m[2]) ? 're-editing' : 'remixer';
+        if (!out.some((o) => o.name === name && o.role === role)) out.push({ name, role });
+      });
+    });
+    return out;
+  }
   function creditLines(T) {
     unknownRoles.clear();
     const vaRel = releaseMode().mode === 'va';
     const groups = new Map(), special = new Map();
+    const rowsAll = T.tracks.filter((t) => !t.header);
+    // ready Rym positions ("A1", "A1-A3, B1") joined in order, without repetitions
+    const joinPos = (list) => {
+      const picked = new Set();
+      const ix = (p) => rowsAll.findIndex((t) => t.pos === p);
+      const ok = list.join(', ').split(/\s*,\s*/).filter(Boolean).every((p) => {
+        let a = ix(p), b = a;
+        if (a < 0) { const m = p.match(/^(.+?)-(.+)$/); if (!m) return false; a = ix(m[1]); b = ix(m[2]); }
+        if (a < 0 || b < 0) return false;
+        for (let i = Math.min(a, b); i <= Math.max(a, b); i++) picked.add(i);
+        return true;
+      });
+      return ok && picked.size ? trackSpans(picked, rowsAll) : [...new Set(list)].join(', ');
+    };
     const addSpecial = (name, role, tracks) => {
       splitNames(name).forEach((n) => {
         const k = n.toLowerCase() + '|' + role;
@@ -3040,26 +3200,37 @@
         if (!g.roles.includes(role)) g.roles.push(role);
       });
     });
-    // remixers from "(Name Remix)" titles when the source has no remix credit for that person (not the artist's own remixes)
+    // version authors from the titles: "(Name Remix)", "(A ft. B Rework)" -> remixer, "(Name Edit)" -> re-editing; not the artist's own versions, nor people the source already credits
     {
-      const ownK = [D.artist, D.artistSearch].concat((D.artistsList || []).map((a) => a.name)).filter(Boolean).map((x) => x.toLowerCase());
-      const known = new Set((D.creditList || []).filter((c) => /remix/i.test(c.role || '')).map((c) => c.name.toLowerCase()));
-      const rmx = new Map();
-      T.tracks.filter((t) => !t.header).forEach((t) => {
-        [...(t.plain || t.title || '').matchAll(/[(\[]([^()\[\]]+?)\s+(?:remix|re-?mix|rmx)\)?[)\]]/gi)].forEach((m) => {
-          const who = m[1].replace(/['’]s$/i, '').trim();
-          const k = who.toLowerCase();
-          if (!who || /^(original|extended|radio|club|dub|vocal|instrumental|official|album|single|short|long|the|a|new|\d+"?)$/i.test(who) || known.has(k) || ownK.some((o) => o === k)) return;
-          if (!rmx.has(k)) rmx.set(k, { name: who, pos: [] });
-          rmx.get(k).pos.push(t.orig || t.pos);
+      const known = new Set((D.creditList || []).filter((c) => /remix|edit|rework|version|mix(ed)?\b.*\bversion/i.test(c.role || '') && !/^mixed/i.test(c.role || '')).map((c) => nameKey(c.name)));
+      const own = [D.artist, D.artistSearch].concat((D.artistsList || []).map((a) => a.name)).filter((x) => x && !isVarious(x)).map(nameKey);
+      const made = new Map();
+      const rowsV = T.tracks.filter((t) => !t.header);
+      // chi firma un remix può firmare anche un "Dub" nello stesso disco || whoever signs a remix may also sign a "Dub" on the same record
+      const signed = rowsV.flatMap((t) => versionAuthors(t.plain || t.title || '')).map((v) => nameKey(v.name));
+      rowsV.forEach((t) => {
+        const mine = own.concat(mainArtists(t).map(nameKey)); // un ospite può anche firmare il remix || a guest may also sign the remix
+        versionAuthors(t.plain || t.title || '', signed).forEach(({ name, role }) => {
+          const k = nameKey(name);
+          if (known.has(k) || mine.includes(k)) return;
+          const key = k + '|' + role;
+          if (!made.has(key)) made.set(key, { name, role, pos: [] });
+          made.get(key).pos.push(t.orig || t.pos);
         });
       });
-      rmx.forEach((x) => {
-        const tracks = rymTracks(x.pos.join(', '), T) || x.pos.join(', ');
+      made.forEach((x) => {
+        const raw = [...new Set(x.pos)].join(', ');
+        const tracks = rymTracks(raw, T) || raw;
         const k = x.name.toLowerCase() + '|' + tracks;
-        if (!groups.has(k)) groups.set(k, { name: x.name, roles: ['remixer'], tracks, raw: x.pos.join(', ') });
+        if (!groups.has(k)) groups.set(k, { name: x.name, roles: [x.role], tracks, raw });
+        else if (!groups.get(k).roles.includes(x.role)) groups.get(k).roles.push(x.role);
       });
     }
+    // guests written in the track artist ("A feat. B - Title"): "featured" line, without duplicates
+    T.tracks.filter((t) => !t.header).forEach((t) => {
+      const L = splitLead(t.artist);
+      if (L.kind === 'feat' || L.kind === 'with') addSpecial(L.rest.replace(/\s+(?:pres\.?|presents)\s+.*$/i, ''), L.kind === 'feat' ? 'featured' : 'guest', t.pos);
+    });
     T.featured.forEach((f) => addSpecial(f.who, 'featured', f.pos));
     T.guests.forEach((g) => addSpecial(g.who, 'guest', g.pos));
     (T.producers || []).forEach((g) => { if (!(D.creditList || []).some((c) => /^produc/i.test(c.role || '') && nameKey(c.name) === nameKey(g.who))) addSpecial(g.who, 'producer', g.pos); });
@@ -3076,30 +3247,78 @@
       m.tracks = rymTracks(m.raw, T) || [m.tracks, g.tracks].filter(Boolean).join(', ');
     });
     return [...merged.values()].map(({ name, roles, tracks }) => ({ name, roles, tracks }))
-      .concat([...special.values()].map((x) => ({ name: x.name, roles: x.roles, tracks: x.all ? '' : [...new Set(x.tracks)].join(', ') })));
+      .concat([...special.values()].map((x) => ({ name: x.name, roles: x.roles, tracks: x.all ? '' : joinPos(x.tracks) })));
   }
-  // Plain-text credit lines; 🔍 searches the artist and, when you click the result, the line becomes linked
-  let pendingLink = null, creditObs = null;
+  // Plain-text credit lines; 🔍 searches the artist. The picked artist counts for the whole document: credits and tracklist with the same name
+  let pendingLink = null, creditObs = null, linking = false;
+  const links = new Map(); // nome -> { code, rymName } || name -> { code, rymName }
+  const codeId = (code) => (String(code).match(/\d+/) || [''])[0];
+  const creditEl = (k, n) => document.getElementById('credits_' + k + '_' + n);
+  // riga nuova con l'artista collegato, creata dalle funzioni di Rym, al posto di quella in testo semplice || new line with the linked artist, made by Rym's own functions, in place of the plain-text one
+  function relinkLine(n, code, rymName) {
+    const old = creditEl('artist', n);
+    if (!old) return false;
+    const printed = old.value.trim(), roles = (creditEl('roles', n) || {}).value || '', tracks = (creditEl('tracks', n) || {}).value || '';
+    try { W.addCredit('a', codeId(code), String(rymName || printed).replace(/[<>&"]/g, ' ').trim(), n); } catch (e) { return false; }
+    const k = W.credits_num, a = creditEl('artist', k);
+    if (!a || k === n) return false;
+    const li = document.getElementById('credits_' + k);
+    if (li) li.dataset.drym = '1';
+    setVal(a, codeFor(code, printed, rymName));
+    setVal(creditEl('roles', k), roles);
+    setVal(creditEl('tracks', k), tracks);
+    try { W.deleteCredit(n); } catch (e) { /* - */ }
+    if (touched.credits.includes(n)) touched.credits = touched.credits.map((x) => (x === n ? k : x));
+    return true;
+  }
+  function linkCredits(name, code, rymName) {
+    let k = 0;
+    [...document.querySelectorAll('#creditsx input[id^="credits_artist_"]')].forEach((el) => {
+      const v = el.value.trim();
+      if (!v || isCodeTok(v) || !sameName(v, name)) return;
+      if (relinkLine(+el.id.replace(/\D+/g, ''), code, rymName)) k++;
+    });
+    return k;
+  }
+  function linkEverywhere(name, code, rymName) {
+    if (!name || !/^\[Artist\d+\]$/.test(code)) return;
+    links.set(nameKey(name), { name, code, rymName });
+    let t = 0, c = 0;
+    linking = true;
+    try { t = replaceTrackArtist(name, code, rymName); c = linkCredits(name, code, rymName); } finally { linking = false; }
+    if (t || c) toast(say('Collegato: ', 'Linked: ') + name + ' → ' + code + ' (' + t + say(' tracce, ', ' tracks, ') + c + say(' crediti)', ' credits)'));
+  }
+  // artista già collegato (scelto prima, o in "File under") || artist already linked (picked before, or in "File under")
+  function linkOf(name) {
+    const l = links.get(nameKey(name)) || [...links.values()].find((x) => sameName(x.name, name));
+    if (l) return l;
+    const f = filedArtists().find((x) => [x.name, x.alt].some((y) => y && sameName(y, name)));
+    return f ? { code: f.code, rymName: f.name || name } : null;
+  }
   function addCreditLines(lines) {
     if (typeof W.addCredit !== 'function') return toast(say('Funzione crediti di Rym non trovata.', 'Rym credits function not found.'), false);
     lines.forEach((ln) => {
       try { W.addCredit(0, 'XXX', ''); } catch (e) { return; }
       const n = W.credits_num;
-      const a = document.getElementById('credits_artist_' + n);
+      const a = creditEl('artist', n);
       if (!a) return;
-      setVal(a, ln.name);
-      setVal(document.getElementById('credits_roles_' + n), ln.roles.join(', '));
-      setVal(document.getElementById('credits_tracks_' + n), ln.tracks);
-      touched.credits.push(n);
       const li = document.getElementById('credits_' + n);
+      if (li) li.dataset.drym = '1';
+      const L = linkOf(ln.name);
+      if (L) a.value = ln.name; else setVal(a, ln.name);
+      setVal(creditEl('roles', n), ln.roles.join(', '));
+      setVal(creditEl('tracks', n), ln.tracks);
+      touched.credits.push(n);
+      if (L && relinkLine(n, L.code, L.rymName)) return;
       if (li) {
         const s = document.createElement('a');
         s.href = 'javascript:void(0)'; s.textContent = ' 🔍'; s.title = say('Cerca e collega l\'artista', 'Search and link the artist');
         s.addEventListener('click', () => {
-          pendingLink = n;
-          setVal($('#credit_searchterm'), ln.name);
+          pendingLink = n; pendingTrack = null;
+          const who = a.value.trim() || ln.name;
+          setVal($('#credit_searchterm'), who);
           const fr = $('#creditlist'); // stessa URL di searchCredits() di Rym / same URL as Rym's searchCredits()
-          if (fr) fr.src = '/go/searchcredits?searchterm=' + encodeURIComponent(ln.name);
+          if (fr) fr.src = '/go/searchcredits?searchterm=' + encodeURIComponent(who);
         });
         (li.querySelector('.credits_artist') || li).appendChild(s);
       }
@@ -3110,39 +3329,52 @@
   function watchCreditLinks() {
     const ul = $('#creditsx');
     if (!ul || creditObs) return;
-    creditObs = new MutationObserver(() => {
-      // 🔍 in the tracklist: the picked result does not become a credit, its code goes into the tracks
-      if (pendingTrack != null) {
-        const n = W.credits_num;
-        const a = document.getElementById('credits_artist_' + n);
-        if (!a || !/^\[Artist\d+\]$/.test(a.value)) return;
-        const code = a.value, who = pendingTrack;
-        pendingTrack = null;
-        // Rym name from the credit preview (it arrives a moment later): if different, "[ArtistNNN,Name in tracklist]"
+    creditObs = new MutationObserver((list) => {
+      const added = list.flatMap((m) => [...m.addedNodes]).filter((x) => x.nodeType === 1 && /^credits_\d+$/.test(x.id) && !x.dataset.drym && x.isConnected);
+      added.forEach((li) => {
+        const n = +li.id.replace(/\D+/g, '');
+        const a = creditEl('artist', n);
+        if (!a || !/^\[Artist\d+\]$/.test(a.value.trim())) return;
+        li.dataset.drym = '1';
+        const code = a.value.trim();
+        const forTrack = pendingTrack, forLine = pendingLink;
+        pendingTrack = null; pendingLink = null;
+        // Rym name from the credit preview (it may arrive a moment later): if different, "[ArtistNNN,Printed name]"
         let tries = 0;
         const done = () => {
           const pv = document.getElementById('credits_artist_' + n + '_preview');
           const rymName = pv ? pv.textContent.trim() : '';
           if (pv && !rymName && tries++ < 8) { setTimeout(done, 200); return; }
-          try { W.deleteCredit(n); } catch (e) { /* - */ }
-          const k = replaceTrackArtist(who, code, rymName);
-          toast(say('Collegato in ', 'Linked in ') + k + say(' tracce: ', ' tracks: ') + who + ' → ' + code);
+          if (forTrack != null) {
+            // 🔍 nella tracklist: il risultato scelto non è un credito in più || 🔍 in the tracklist: the picked result is not one more credit
+            try { W.deleteCredit(n); } catch (e) { /* - */ }
+            linkEverywhere(forTrack, code, rymName);
+          } else if (forLine != null && creditEl('artist', forLine)) {
+            const who = creditEl('artist', forLine).value.trim();
+            try { W.deleteCredit(n); } catch (e) { /* - */ }
+            if (isCodeTok(who)) return;
+            linkEverywhere(who, code, rymName);
+          } else if (rymName) linkEverywhere(rymName, code, rymName); // credito aggiunto a mano || credit added by hand
         };
         done();
-        return;
-      }
-      if (pendingLink == null) return;
-      const n = W.credits_num;
-      const a = document.getElementById('credits_artist_' + n);
-      if (!a || n === pendingLink || !/^\[Artist\d+\]$/.test(a.value)) return;
-      // the linked credit takes the roles and tracks of the plain-text line, which is removed
-      setVal(document.getElementById('credits_roles_' + n), (document.getElementById('credits_roles_' + pendingLink) || {}).value || '');
-      setVal(document.getElementById('credits_tracks_' + n), (document.getElementById('credits_tracks_' + pendingLink) || {}).value || '');
-      try { W.deleteCredit(pendingLink); } catch (e) { /* - */ }
-      touched.credits = touched.credits.filter((x) => x !== pendingLink).concat([n]);
-      pendingLink = null;
+      });
     });
     creditObs.observe(ul, { childList: true });
+    // code typed by hand in a credit line instead of the name: it counts for every entry
+    const was = new WeakMap();
+    ul.addEventListener('focusin', (e) => { if (/^credits_artist_\d+$/.test(e.target.id || '')) was.set(e.target, e.target.value.trim()); });
+    ul.addEventListener('change', (e) => {
+      if (linking || !was.has(e.target)) return;
+      const old = was.get(e.target), now = e.target.value.trim();
+      was.set(e.target, now);
+      typedCode(old, now);
+    });
+  }
+  // nome sostituito a mano da "[ArtistNNN]" o "[ArtistNNN,Nome]" || name replaced by hand with "[ArtistNNN]" or "[ArtistNNN,Name]"
+  function typedCode(old, now) {
+    const m = String(now || '').trim().match(/^\[Artist(\d+)(,[^\]]*)?\]$/);
+    if (!m || !old || isCodeTok(old) || !/[\p{L}\p{N}]/u.test(old)) return;
+    linkEverywhere(old.trim(), '[Artist' + m[1] + ']', m[2] ? '\u0000' : '');
   }
 
   // Splits and collabs: when an artist appears in "File under", "Name - Title" in the tracklist becomes "[ArtistNNN] - Title"
@@ -3156,6 +3388,12 @@
       return m ? { code: '[Artist' + m[1] + ']', name: a ? a.textContent.trim() : '', alt: (m[2] || '').trim() } : null;
     }).filter((x) => x && (x.name || x.alt));
   }
+  function linkFiledCredits() {
+    let n = 0;
+    linking = true;
+    try { filedArtists().forEach((f) => [...new Set([f.name, f.alt].filter(Boolean))].forEach((x) => { n += linkCredits(x, f.code, f.name || x); })); } finally { linking = false; }
+    return n;
+  }
   function linkTrackArtists() {
     const fa = filedArtists();
     if (!fa.length) return 0;
@@ -3166,7 +3404,7 @@
       if (!m) return title;
       let hit = false;
       const names = (x) => [x.name, x.alt].filter(Boolean);
-      const findA = (p) => fa.find((x) => names(x).some((n) => nameKey(n) === nameKey(p))) || fa.find((x) => names(x).some((n) => looseKey(n) === looseKey(p)));
+      const findA = (p) => fa.find((x) => names(x).some((n) => nameKey(n) === nameKey(p))) || fa.find((x) => names(x).some((n) => sameName(n, p)));
       const whole = findA(m[1]);
       const parts = whole ? [m[1]] : splitArtists(m[1]);
       const out = parts.map((p, i) => {
@@ -3279,23 +3517,24 @@
     });
   }
   // separators between artists; the comma inside "[Artist123,Name]" does not count
-  const SEP = /(\s*(?:&|,(?![^\[]*\])|\s+and\s+|\s+vs\.?\s+|\s+x\s+)\s*)/i;
-  const splitArtists = (str) => { const H = hideNames(str); return H.text.split(SEP).map((p) => H.show(p)); };
+  const SEP = /(\s*(?:&|,(?![^\[]*\])|\s+and\s+|\s+vs\.?\s+|\s+x\s+(?![&,]))\s*)/i;
+  // even indexes = names, odd = separators; guests and "Presents ..." count as a separator: they stay as text, with no magnifier
+  const splitArtists = (str) => { const L = splitLead(str); const H = hideNames(L.lead); const p = H.text.split(SEP).map((y) => H.show(y)); return L.kind ? p.concat(L.sep + L.rest) : p; };
   const isCodeTok = (p) => /^\[Artist\d+(,[^\]]*)?\]$/.test(String(p || '').trim());
   // tolerant name comparison: without leading "The", punctuation and accents
   const looseKey = (x) => fold(x).replace(/^the\s+/, '').replace(/[^\p{L}\p{N}]+/gu, '');
   // Rym name different from the printed one: "[ArtistNNN,Printed name]"
   const codeFor = (code, printed, rymName) => (rymName && printed && printed.trim() !== rymName.trim() && nameKey(printed) !== nameKey(rymName) ? code.replace(/\]$/, ',' + printed.trim() + ']') : code);
   const isHeadRow = (el) => /^\s*\[b\]/i.test(el.value || '') || !((document.getElementById(el.id.replace('title', 'number')) || {}).value || '').trim();
+  const sameName = (a, b) => { const x = nameKey(a), y = nameKey(b); if (!x || !y) return false; const p = looseKey(a); return x === y || (!!p && p === looseKey(b)); };
   function replaceTrackArtist(name, code, rymName) {
-    const key = nameKey(name);
     let n = 0;
     const swap = (title) => {
       const m = String(title || '').match(/^(.+?)\s+-\s+(.+)$/);
       if (!m) return title;
-      const parts = splitArtists(m[1]);
+      const parts = sameName(m[1], name) ? [m[1]] : splitArtists(m[1]);
       let hit = false;
-      const out = parts.map((p, i) => (i % 2 === 0 && !isCodeTok(p) && nameKey(p) === key ? (hit = true, codeFor(code, p, rymName)) : p)).join('');
+      const out = parts.map((p, i) => (i % 2 === 0 && !isCodeTok(p) && sameName(p, name) ? (hit = true, p.match(/^\s*/)[0] + codeFor(code, p, rymName) + p.match(/\s*$/)[0]) : p)).join('');
       if (!hit) return title;
       n++;
       return out + ' - ' + m[2];
@@ -3323,10 +3562,10 @@
         splitArtists(m[1]).filter((p, i) => i % 2 === 0 && p.trim() && !isCodeTok(p)).forEach((name) => {
           const a = document.createElement('a');
           a.className = 'drym_tl'; a.href = 'javascript:void(0)'; a.textContent = '🔍';
-          a.title = say('Cerca ', 'Search ') + name.trim() + say(' e collegalo in tutte le tracce', ' and link it in all tracks');
+          a.title = say('Cerca ', 'Search ') + name.trim() + say(' e collegalo in tracklist e crediti', ' and link it in tracklist and credits');
           css(a, { marginLeft: '4px', textDecoration: 'none', fontSize: '12px' });
           a.addEventListener('click', () => {
-            pendingTrack = name.trim();
+            pendingTrack = name.trim(); pendingLink = null;
             watchCreditLinks();
             setVal($('#credit_searchterm'), pendingTrack);
             const fr = $('#creditlist');
@@ -3349,7 +3588,20 @@
       clearTimeout(t); t = setTimeout(decorateTracks, 300);
     });
     trackObs.observe(box, { childList: true, subtree: true });
-    box.addEventListener('change', () => { clearTimeout(t); t = setTimeout(decorateTracks, 300); });
+    // code typed by hand in a track ("[ArtistNNN] - Title"): it counts for every entry with that name
+    const was = new WeakMap();
+    box.addEventListener('focusin', (e) => { if (/^track_track_title/.test(e.target.id || '')) was.set(e.target, e.target.value); });
+    box.addEventListener('change', (e) => {
+      clearTimeout(t); t = setTimeout(decorateTracks, 300);
+      if (linking || !was.has(e.target) || (D && D.classical)) return;
+      const cut = (x) => { const m = String(x || '').match(/^(.+?)\s+-\s+.+$/); return m ? m[1] : ''; };
+      const a = cut(was.get(e.target)), b = cut(e.target.value);
+      was.set(e.target, e.target.value);
+      if (!a || !b || a === b) return;
+      if (isCodeTok(b)) { typedCode(a, b); return; }
+      const p = splitArtists(a), q = splitArtists(b);
+      if (p.length === q.length) p.forEach((x, i) => { if (i % 2 === 0 && x !== q[i]) typedCode(x, q[i]); });
+    });
   }
   let filedObs = null;
   function watchFiledUnder() {
@@ -3379,7 +3631,8 @@
           if (hit && cb) { pendingUncredited.delete(hit); if (cb.checked) cb.click(); }
         });
       }
-      if (linkTrackArtists()) { decorateTracks(); toast(say('Artisti collegati nella tracklist', 'Artists linked in the tracklist')); }
+      const inCredits = linkFiledCredits();
+      if (linkTrackArtists() || inCredits) { decorateTracks(); toast(say('Artisti collegati nella tracklist e nei crediti', 'Artists linked in the tracklist and in the credits')); }
     });
     filedObs.observe(ul, { childList: true, subtree: true });
   }
@@ -3535,7 +3788,7 @@
     if (size === '5"' && OPTICAL_ALL.includes(fmt)) size = undefined;
 
     // 1.5 Release type (+ performance attributes, which can move it to "Additional releases")
-    let G = guessType(fmt, size);
+    let G = guessType(fmt, size, T);
     const P = perfAttrs(T, G.type);
     if (P.additional && G.type !== 'b') G = { type: 'x', reason: 'content: ' + P.attrs.filter((a) => ADDITIONAL.some((x) => x[1] === a[1]) || a[0] === 132 || a[0] === 18).map((a) => a[1]).join(', '), sure: false };
     clickRadio('type', G.type);
@@ -3557,7 +3810,7 @@
     // Rym standard title for singles (physical formats only: digital singles keep the retailer title)
     let suggested = '';
     if (G.type === 'i' && !digital) {
-      suggested = singleTitle(T.tracks);
+      suggested = singleTitle(T.tracks, T.title);
       if (suggested && suggested.toLowerCase() !== (T.title || '').toLowerCase()) {
       } else suggested = '';
     }
@@ -3668,21 +3921,18 @@
     }
     if (noLabel) warn.push('No label' + (SRC === 'Bandcamp' ? ' (probably self-released)' : '') + ': pick "(No Label)" from the results on the right (3.3).');
 
-    // Untitled releases ("Untitled" on Discogs), except singles (for them the title comes from the tracks):
-    // the Rym wiki says self-titled (artist name); the catalog number is offered as an alternative.
+    // untitled releases: the catalog number is proposed (Rym usage, user choice); without it, the artist name. "s/t" = artist name. Two-sided singles: the track titles first
     const suggestions = suggested ? [suggested] : [];
-    const firstTrack = (T.tracks.find((t) => !t.header) || {});
-    // also V/A releases without a real title (Beatport writes "Various Artists" as the title)
-    if ((/^\[?(untitled|s\/t|self[\s-]?titled)\]?$/i.test((D.title || '').trim()) || (D.various && isVarious(D.title || ''))) && G.type !== 'i') {
-      // untitled 4-track EP: title from the spine, else the highlighted track, else A1 (wiki "Release types" §2.1)
-      const ep4 = G.type === 'e' && T.tracks.filter((t) => !t.header).length === 4 && firstTrack.title;
-      const n0 = suggestions.length;
-      if (ep4) suggestions.push(firstTrack.plain || firstTrack.title);
-      else if (D.artist && !D.various) suggestions.push(RM.mode === 'split' ? RM.fileUnder.join(' / ') : D.artist);
-      else if (catno && catno !== 'n/a') suggestions.push(catno);
-      if (suggestions.length > n0) warn.push(ep4 ? say('EP senza titolo: titolo dalla costa, se no la traccia in evidenza, se no la prima (pulsante sotto)', 'Untitled EP: title from the spine, else the highlighted track, else the first one (button below)')
-        : D.various ? say('V/A senza titolo: proposto il numero di catalogo (pulsante sotto)', 'Untitled V/A: the catalog number is proposed (button below)')
-          : say('Release senza titolo: per la wiki Rym è self-titled (pulsante sotto)', 'Untitled release: per the Rym wiki it is self-titled (button below)'));
+    const noTitle = [D.title, T.title].some((x) => UNTITLED.test(String(x || '').trim())) || (D.various && isVarious(T.title || ''));
+    const selfT = /^[\[(]?\s*(s\/t|self[\s-]?titled)\s*[\])]?$/i.test(String(D.title || '').trim());
+    if (noTitle || selfT) {
+      const who = D.various ? '' : RM.mode === 'split' ? RM.fileUnder.join(' / ') : D.artist;
+      const t = noTitle && catno ? catno : who;
+      if (t) {
+        suggestions.push(t);
+        if (!suggested) warn.push(t === catno ? say('Release senza titolo: proposto il numero di catalogo (pulsante sotto)', 'Untitled release: the catalog number is proposed (button below)')
+          : say('Release senza titolo: proposto il nome dell\'artista (pulsante sotto)', 'Untitled release: the artist name is proposed (button below)'));
+      }
     }
 
     // split without a real title: the title is the list of artists as in the name (wiki §8.5)
@@ -3815,6 +4065,7 @@
         linkTrackArtists();
         decorateTracks();
         watchTracks();
+        watchCreditLinks();
         const heads = T.tracks.filter((t) => t.header).length;
         log.push('Tracks: ' + (T.tracks.length - heads) + (heads ? ' + ' + heads + ' headers (works in several movements, no number)' : ''));
         sum.push((T.tracks.length - heads) + ' tracks' + (heads ? ' + ' + heads + ' headers' : '') + (isAnalog() && !durVinyl && (D.tracks || []).some((t) => t.dur) ? ', no track times' : ''));
