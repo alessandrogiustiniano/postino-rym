@@ -13,6 +13,7 @@
 // @grant        GM_setClipboard
 // @grant        GM_openInTab
 // @grant        GM_addValueChangeListener
+// @grant        GM_registerMenuCommand
 // @grant        unsafeWindow
 // @connect      api.discogs.com
 // @connect      www.discogs.com
@@ -37,7 +38,8 @@
   const host = location.hostname;
 
   // ---------- utilità comuni ----------
-  const clean = (s) => (s || '').replace(/\s\(\d+\)$/, '').trim(); // "Artista (2)" -> "Artista"
+  // "Artista (2)" -> "Artista"; "Beatles, The" -> "The Beatles" || "Artist (2)" -> "Artist"
+  const clean = (s) => (s || '').replace(/\s\(\d+\)$/, '').trim().replace(/^([^,]+), (The|Los|Las|Les)$/, '$2 $1');
   const $ = (sel) => document.querySelector(sel);
   const pad2 = (n) => String(n).padStart(2, '0');
   const isVarious = (name) => /^various( artists)?$/i.test(clean(name));
@@ -90,14 +92,16 @@
   // =====================================================================
   //  LETTURA DELLE FONTI (usata dalle pagine delle fonti e da "Importa da link")
   // =====================================================================
-  function getJSON(url, ok, ko) {
+  // fonte che non risponde: ci si ferma dopo 25 secondi || source that does not answer: give up after 25 seconds
+  const WAIT = 25000, SLOW = say('la fonte non risponde, riprova', 'the source is not answering, try again');
+  function getJSON(url, ok, ko, wait) {
     const headers = { Accept: 'application/json' };
     let tok = '';
     try { tok = /api\.discogs\.com/.test(url) ? String(GM_getValue('discogs_token') || '').trim() : ''; } catch (e) { tok = ''; }
     if (tok) headers.Authorization = 'Discogs token=' + tok;
     // anonymous: senza i cookie del sito (con i cookie di discogs.com l'API può rispondere 401)
     GM_xmlhttpRequest({
-      method: 'GET', url, headers, anonymous: true,
+      method: 'GET', url, headers, anonymous: true, timeout: wait || WAIT, ontimeout: () => ko(SLOW),
       onload: (r) => {
         if (r.status !== 200) return ko(r.status);
         let j; try { j = JSON.parse(r.responseText); } catch (e) { return ko('JSON'); }
@@ -131,6 +135,12 @@
   const sideLetter = (i) => (i < 26 ? '' : String.fromCharCode(64 + Math.floor(i / 26))) + String.fromCharCode(65 + (i % 26));
   const SIDED_FMT = /^(vinyl|lathe cut|flexi-disc|shellac|acetate|cassette|microcassette|reel-to-reel|8-track cartridge)$/i;
 
+  // codici degli artisti sulla fonte: servono per ricordare un artista già collegato, senza confondere gli omonimi || artist ids on the source: used to remember a linked artist without mixing up namesakes
+  function artistIds(prefix, pairs) {
+    const seen = new Set();
+    return pairs.filter(([name, id]) => { const n = String(name || '').trim(), k = n + '|' + id; if (!n || !id || isVarious(n) || /^(unknown( artist)?|no artist|anonymous|traditional|\[.*\])$/i.test(n) || seen.has(k)) return false; seen.add(k); return true; })
+      .map(([name, id]) => [String(name).trim(), prefix + id]).slice(0, 600);
+  }
   function normalizeDiscogs(d, doc) {
     // Artista
     let artist = '';
@@ -235,6 +245,7 @@
     const img0 = (d.images || []).find((x) => x.type === 'primary') || (d.images || [])[0];
     return {
       source: 'Discogs',
+      artistIds: artistIds('d', [d].concat((d.tracklist || []).flatMap((t) => [t].concat(t.sub_tracks || []))).flatMap((x) => [].concat(x.artists || [], x.extraartists || [])).flatMap((a) => [[clean(a.name), a.id], [clean(a.anv || ''), a.id]])),
       artUrl: img0 && img0.uri ? img0.uri : '',
       id: d.id,
       url: 'https://www.discogs.com/release/' + d.id,
@@ -310,6 +321,56 @@
   // "Austin (ro)", "Offset (ECU)", "DAV (Croatia)": la nazione distingue gli omonimi, non fa parte del nome
   const CC = 'UK|GB|US|USA|NL|DE|GER|FR|FRA|IT|ITA|ES|ESP|SP|PT|BR|BRA|AR|ARG|AU|AUS|CA|CAN|JP|JPN|RO|ROU|ECU|EC|CL|CHL|CO|COL|PE|PER|MX|MEX|UY|URU|VE|VEN|BE|BEL|CH|SUI|AT|AUT|PL|POL|CZ|SK|HU|HUN|BG|BUL|RS|SRB|HR|CRO|SI|GR|GRE|TR|TUR|RU|RUS|UA|UKR|BY|GE|GEO|AM|AZ|IL|ISR|IE|IRL|DK|DEN|SE|SWE|NO|NOR|FI|FIN|EE|LV|LT|IS|LU|MD|KR|KOR|CN|IN|IND|ZA|RSA|TN|TUN|MA|MAR|EG|LB|NZ';
   const noCountry = (n) => { const x = String(n || ''); const m = x.match(/^(.*\S)\s+\(([^()]+)\)$/); return m && (new RegExp('^(?:' + CC + ')$', 'i').test(m[2]) || RYM_COUNTRIES.some((c) => c.toLowerCase() === m[2].toLowerCase())) ? m[1] : x; };
+  // riga di crediti scritta nel testo di Bandcamp: "Written and produced by X", "Vocals on 3 by X", "Scritto e prodotto da X", "Artwork: X" -> [{ name, role, tracks }] || credit line in the Bandcamp text
+  const ROLE_WORDS = [
+    [/^(?:scritt[oaie]|escrit[oa]s?|écrite?s?|geschrieben)$/i, 'Written'], [/^(?:compost[oaie]|compuest[oa]s?|composée?s?|komponiert)$/i, 'Composed'],
+    [/^(?:prodott[oaie]|producid[oa]s?|produzid[oa]s?|produite?s?|produziert|produzione)$/i, 'Produced'], [/^(?:arrangiat[oaie]|arrangiament[oi]|arreglad[oa]s?|arranjad[oa]s?|arrangée?s?|arrangiert)$/i, 'Arranged'],
+    [/^(?:registrat[oaie]|registrazion[ei]|grabad[oa]s?|gravad[oa]s?|enregistrée?s?|aufgenommen)$/i, 'Recorded'], [/^(?:mi(?:x|ss)at[oaie]|mi(?:x|ss)aggio|mezclad[oa]s?|mixad[oa]s?|mixagem|mixée?s?|gemischt|abgemischt|mix)$/i, 'Mixed'],
+    [/^(?:masterizzat[oaie]|masterizzazione|masterizad[oa]s?|masterização|masterisée?s?|gemastert|master)$/i, 'Mastered'], [/^(?:suonat[oaie]|eseguit[oaie]|tocad[oa]s?|gespielt)$/i, 'Performed'],
+    [/^(?:remixat[oaie]|remixad[oa]s?|remixée?s?)$/i, 'Remixed'], [/^(?:copertina|portada|capa|pochette)$/i, 'Cover'], [/^(?:illustrazion[ei]|disegn[oi]|ilustración|illustration)$/i, 'Illustration'], [/^(?:grafica|progetto grafico|diseño|graphisme|grafik|gestaltung)$/i, 'Design'],
+    [/^(?:fot[oi]|fotografi[ae]|fotografía|photographies?|fotos?)$/i, 'Photography'], [/^(?:test[oi]|paroles|letras?)$/i, 'Lyrics'], [/^(?:music(?:a|he)|musique|música|musik)$/i, 'Music'], [/^(?:voc[ei]|voix|voz|gesang)$/i, 'Vocals'],
+    [/^(?:chitarr[ae]|guitarra|guitare|gitarre)$/i, 'Guitar'], [/^(?:basso|bajo|baixo|basse)$/i, 'Bass'], [/^(?:batteria|batería|bateria|batterie|schlagzeug)$/i, 'Drums'], [/^(?:pianoforte)$/i, 'Piano'], [/^(?:sintetizzator[ei]|synth)$/i, 'Synthesizer'],
+    [/^(?:tastier[ae]|teclados?|claviers?)$/i, 'Keyboards'], [/^(?:percussioni|percusión|percussão|percussions)$/i, 'Percussion'], [/^(?:sassofono|sax)$/i, 'Saxophone'], [/^(?:tromba|trompeta|trompette)$/i, 'Trumpet'], [/^(?:violino|violín|violon)$/i, 'Violin']
+  ];
+  function readCreditLine(line, count) {
+    let l = String(line || '').replace(/[“”]/g, '"').replace(/\s+/g, ' ').trim().replace(/^[-–—•*·]\s*/, '').replace(/[.,]$/, '');
+    if (!l || l.length > 160) return null;
+    // "Written by A, except track 3 written by B": A su tutte tranne la 3, B sulla 3 || A on every track but 3, B on 3
+    const ex = l.match(/^(.+?),?\s*[(]?\b(?:except|excluding|tranne|eccetto|salvo|excepto|exceto|sauf|außer)\b\s*(?:for\s+|on\s+|la\s+|le\s+)?(?:tracks?|tracc[ei]a?|bran[oi]|pistas?|titres?|faixas?|songs?)?\s*(\d{1,3}(?:\s*(?:,|&|and|e)\s*\d{1,3})*)\b\s*[,:]?\s*(.*?)[)]?$/i);
+    if (ex) {
+      const out = ex[2].split(/\D+/).map(Number), A = readCreditLine(ex[1], count);
+      if (!A || out.some((n) => n < 1 || n > count)) return null;
+      const rest = Array.from({ length: count }, (x, i) => i + 1).filter((n) => !out.includes(n)).join(', ');
+      return A.map((c) => Object.assign(c, { tracks: rest })).concat((ex[3] && readCreditLine('track ' + out.join(', ') + ' ' + ex[3], count)) || []);
+    }
+    // tracce: "on 3", "on tracks 2 & 4", "(tracks 1-3)", "sulla traccia 3"; solo numeri che esistono nel disco || only numbers that exist on the record
+    let tracks = '';
+    const NUMS = '(\\d{1,3}(?:\\s*(?:,|&|\\+|-|–|\\band\\b|\\be\\b|\\bto\\b)\\s*\\d{1,3})*)';
+    const WORD = '(?:track(?:s)?|tracc[ei]a?|bran[oi]|pistas?|titres?|faixas?|songs?|no\\.?|#)';
+    const TR = [new RegExp('\\s*[(\\[]\\s*(?:(?:on|su|sulle|sulla|sul|en|sur|auf|em)\\s+)?' + WORD + '?\\s*' + NUMS + '\\s*[)\\]]', 'i'), new RegExp('\\s+(?:on|su|sulle|sulla|sul|en|sur|auf|em)\\s+' + WORD + '?\\s*' + NUMS + '(?=\\s|$|:)', 'i'), new RegExp('^' + WORD + '\\s*' + NUMS + '\\s*[:,-]?\\s+(?=\\p{L})', 'iu')];
+    for (const re of TR) {
+      const m = l.match(re);
+      if (!m) continue;
+      const list = [];
+      m[1].replace(/\s*(?:to|–)\s*/gi, '-').split(/\s*(?:,|&|\+|\band\b|\be\b)\s*/i).forEach((x) => { const r = x.split(/\s*-\s*/).map(Number); for (let i = r[0]; i <= (r[1] || r[0]) && list.length < 200; i++) list.push(i); });
+      if (!list.length || list.some((n) => n < 1 || n > count)) return null;
+      tracks = [...new Set(list)].join(', ');
+      l = (l.slice(0, m.index) + ' ' + l.slice(m.index + m[0].length)).replace(/\s+/g, ' ').replace(/\s+:/, ':').trim();
+      break;
+    }
+    const m = l.match(/^(\p{L}[\p{L} &\/,'’-]{2,60}?)\s+(by|:|di|del|da|dal|dalla|a cura di|por|par|von|de)\s+(.{2,80})$/iu) || l.match(/^(\p{L}[\p{L} &\/,'’-]{2,60}?)(:)\s*(.{2,80})$/iu);
+    if (!m) return null;
+    const native = /^(by|:)$/i.test(m[2]);
+    const head = m[1].replace(/^(?:all\s+)?(?:tracks?|songs?|music|tutti i brani|tutte le tracce|tutto|brani)\s+(?=\p{L}+(?:ed|en|tt[oaie]|at[oaie]|st[oaie])\b)/iu, '').replace(/^(?:this|the)\s+(?:record|album|ep|lp|release|track|music)\s+(?:was|is|has been)\s+/i, '').replace(/\s+(?:in|at|@)\s+.+$/i, '');
+    const roles = head.split(/\s*(?:,|&|\/|\band\b|\bund\b|\s(?:e|ed|et|y)\s)\s*/i).map((r) => r.trim()).filter(Boolean);
+    if (!roles.length || !roles.every((r) => r.split(/\s+/).length <= 3)) return null;
+    const known = roles.map((r) => (ROLE_WORDS.find(([re]) => re.test(r)) || [])[1]);
+    // con "di", "da", "por"… servono ruoli noti: "Canzoni di una volta" non è un credito || with "di", "da", "por"… only known roles
+    if (!native && !known.every(Boolean)) return null;
+    // "mix: Bob" è un ruolo; "Mix by" pure; "Master of Puppets by X" resta fuori per la regola delle 3 parole || -
+    const names = m[3].replace(/\s*\(.*?\)\s*/g, ' ').replace(/\s+(?:at|@|for|in|presso|nello|nel|chez|bei|im|en)\s+.*$/i, '').split(native ? /\s*(?:,|&|\band\b|\+)\s*/i : /\s*(?:,|&|\+|\s(?:e|ed|et|y|und)\s)\s*/i).map((n) => n.trim()).filter((n) => n && n.length <= 40 && !/https?:|www\.|\bby\b/i.test(n));
+    return names.flatMap((n) => roles.map((r, i) => { const x = known[i] || r; return { name: n, role: x.charAt(0).toUpperCase() + x.slice(1) + (/ by$/i.test(x) ? '' : ' By'), tracks }; }));
+  }
   function normalizeBandcamp(doc, loc) {
     const ld = readJsonLd(doc);
     const tr = readTralbum(doc);
@@ -401,14 +462,7 @@
     // crediti scritti nel testo ("mastered by X", "artwork: Y") -> righe di credito
     const creditText = [doc.querySelector('.tralbum-credits') && doc.querySelector('.tralbum-credits').textContent, tr?.current?.credits].find(Boolean) || '';
     const textCredits = [];
-    creditText.split(/\n|<br>|;/).map((l) => l.trim()).filter(Boolean).forEach((l) => {
-      const m = l.match(/^([A-Za-z][A-Za-z &/,'-]{2,40}?)\s+(?:by|:)\s+(.{2,80})$/i) || l.match(/^([A-Za-z][A-Za-z &/'-]{2,30}):\s*(.{2,80})$/);
-      if (!m) return;
-      const roles = m[1].split(/\s*(?:,|&|\/|\band\b)\s*/i).map((r) => r.trim()).filter(Boolean);
-      if (!roles.every((r) => r.split(/\s+/).length <= 3)) return;
-      const names = m[2].replace(/\s*\(.*?\)\s*/g, ' ').replace(/\s+(?:at|@|for|in)\s+.*$/i, '').split(/\s*(?:,|&|\band\b|\+)\s*/i).map((n) => n.trim()).filter((n) => n && n.length <= 40 && !/https?:|www\./i.test(n));
-      names.forEach((n) => roles.forEach((r) => textCredits.push({ name: n, role: r.charAt(0).toUpperCase() + r.slice(1) + (/ by$/i.test(r) ? '' : ' By'), tracks: '' })));
-    });
+    creditText.split(/\n|<br>|;/).forEach((l) => { const c = readCreditLine(l, tracks.length); if (c) textCredits.push(...c); });
 
     // pagina traccia che fa parte di un album: non è un singolo a sé
     const partOfAlbum = isTrack && !!(tr?.album_url || (ld?.inAlbum && (ld.inAlbum.numTracks || 0) > 1));
@@ -526,6 +580,7 @@
     const img = r.image && (r.image.dynamic_uri || r.image.uri) ? String(r.image.dynamic_uri || r.image.uri).replace('{w}x{h}', '1400x1400') : '';
     return {
       source: 'Beatport',
+      artistIds: artistIds('b', [r].concat(list).flatMap((x) => [].concat(x.artists || [], x.remixers || [])).map((a) => [bpName(a.name), a.id])),
       url: 'https://www.beatport.com/release/' + (r.slug || 'release') + '/' + r.id,
       artist,
       artistSearch: various ? '' : relArtists[0] || '',
@@ -553,6 +608,20 @@
     };
   }
 
+  // tutti gli artisti citati nei dati MusicBrainz, col loro identificativo || every artist in the MusicBrainz data, with its id
+  function mbArtists(root) {
+    const out = [], seen = new Set();
+    const walk = (x, depth) => {
+      if (!x || typeof x !== 'object' || depth > 14 || seen.has(x)) return;
+      seen.add(x);
+      if (Array.isArray(x)) return x.forEach((y) => walk(y, depth + 1));
+      if (x.entityType === 'artist' && x.gid) out.push([x.name, x.gid]);
+      if (x.artist && x.artist.gid && x.name) out.push([x.name, x.artist.gid]);
+      Object.keys(x).forEach((k) => walk(x[k], depth + 1));
+    };
+    walk(root, 0);
+    return out;
+  }
   function normalizeMB(doc, loc) {
     const js = [...doc.querySelectorAll('script[type="application/json"]')].map((x) => x.textContent).find((x) => x.includes('"initialCreditsMode"'));
     if (!js) throw new Error(say('dati release non trovati.', 'release data not found.'));
@@ -680,6 +749,7 @@
     const mediaLinks = mediaFrom((r.relationships || []).filter((x) => x.target_type === 'url').map((x) => t0(x.target && (x.target.name || x.target.href_url))).concat([...doc.querySelectorAll('.external_links a[href]')].map((a) => a.href)));
     return {
       source: 'MusicBrainz',
+      artistIds: artistIds('m', mbArtists(r)),
       id: gid,
       url: 'https://musicbrainz.org/release/' + gid,
       artist: acText(r.artistCredit),
@@ -897,14 +967,14 @@
             if (!alive()) return;
             data.masterYear = mj.year || null; data.mainRelease = mj.main_release || null;
             done(data);
-          }, () => { if (alive()) done(data); });
+          }, () => { if (alive()) done(data); }, 8000);
         };
         if (!a0) return afterArtist();
         getJSON('https://api.discogs.com/artists/' + a0.id, (aj) => {
           if (!alive()) return;
           data.aliases = [aj.realname].concat((aj.aliases || []).map((x) => x.name), aj.namevariations || []).filter((x) => typeof x === 'string' && x.trim()).map((x) => x.replace(/\s*\(\d+\)$/, '').trim()).slice(0, 30);
           afterArtist();
-        }, () => { if (alive()) afterArtist(); });
+        }, () => { if (alive()) afterArtist(); }, 8000);
       }
     };
     let asked = false;
@@ -932,7 +1002,7 @@
     try { u = new URL(String(link || '').trim()); } catch (e) { return fail(say('link non valido', 'invalid link')); }
     const h = u.hostname.replace(/^www\./, '');
     const page = (cb) => GM_xmlhttpRequest({
-      method: 'GET', url: u.href,
+      method: 'GET', url: u.href, timeout: WAIT, ontimeout: () => fail(SLOW),
       onload: (r) => {
         if (r.status !== 200) return fail('HTTP ' + r.status);
         try { cb(r.responseText, new DOMParser().parseFromString(r.responseText, 'text/html')); } catch (e) { fail(e.message); }
@@ -948,7 +1018,7 @@
         // master: prima l'API; se rifiuta, la pagina del master dà la release principale, poi si legge la sua pagina
         return discogsFetch(kind, id, null, done, (why) => {
           GM_xmlhttpRequest({
-            method: 'GET', url: 'https://www.discogs.com/master/' + id,
+            method: 'GET', url: 'https://www.discogs.com/master/' + id, timeout: WAIT, ontimeout: () => fail(why),
             onload: (r) => {
               const h = r.status === 200 ? r.responseText : '';
               const mm = h.match(/mainRelease[^}]{0,80}?Release:\{\\?"discogsId\\?":(\d+)/) || h.match(/href="\/release\/(\d+)/);
@@ -960,7 +1030,7 @@
         });
       }
       return GM_xmlhttpRequest({
-        method: 'GET', url: 'https://www.discogs.com/release/' + id,
+        method: 'GET', url: 'https://www.discogs.com/release/' + id, timeout: 12000, ontimeout: () => discogsFetch(kind, id, null, done, fail),
         onload: (r) => { let doc = null; try { if (r.status === 200) doc = new DOMParser().parseFromString(r.responseText, 'text/html'); } catch (e) { doc = null; } discogsFetch(kind, id, doc && doc.getElementById('dsdata') ? doc : null, done, fail); },
         onerror: () => discogsFetch(kind, id, null, done, fail)
       });
@@ -1016,7 +1086,9 @@
   // Dati salvati: solo un oggetto con i campi del tipo atteso (scarta dati corrotti o di versioni strane)
   function sanitize(o) {
     if (!o || typeof o !== 'object' || Array.isArray(o)) return null;
-    const str = (v) => (v == null ? '' : String(v));
+    // "Rock &amp; Roll", "It&#39;s": entità HTML rimaste nei dati della fonte || HTML entities left in the source data
+    const ENT = { amp: '&', quot: '"', apos: "'", lt: '<', gt: '>', nbsp: ' ' };
+    const str = (v) => (v == null ? '' : String(v)).replace(/&(?:(amp|quot|apos|lt|gt|nbsp)|#(\d{1,6})|#x([0-9a-f]{1,5}));/gi, (all, n, dec, hex) => (n ? ENT[n.toLowerCase()] : (() => { const c = dec ? +dec : parseInt(hex, 16); return c >= 32 && c <= 0x10ffff ? String.fromCodePoint(c) : all; })()));
     const arr = (v) => (Array.isArray(v) ? v : []);
     ['descriptions', 'formatTexts', 'vinylTexts', 'credits', 'genres', 'styles', 'performers', 'featured', 'compilers', 'sideNames'].forEach((k) => { o[k] = arr(o[k]).filter((x) => typeof x === 'string'); });
     o.labels = arr(o.labels).filter((l) => l && typeof l === 'object').map((l) => ({ name: str(l.name), catno: str(l.catno), noCat: !!l.noCat, fromP: !!l.fromP }));
@@ -1026,13 +1098,18 @@
     ['rightsSocieties', 'series', 'mainDescriptions'].forEach((k) => { o[k] = arr(o[k]).filter((x) => typeof x === 'string'); });
     const objs = (v) => arr(v).filter((x) => x && typeof x === 'object' && !Array.isArray(x));
     o.artistsList = objs(o.artistsList).map((a) => ({ name: str(a.name), anv: str(a.anv), join: str(a.join), various: !!a.various }));
-    o.creditList = objs(o.creditList).map((c) => ({ name: str(c.name), role: str(c.role), tracks: str(c.tracks) }));
+    o.creditList = objs(o.creditList).map((c) => ({ name: str(c.name), role: str(c.role), tracks: str(c.tracks) })).filter((c) => !/^(?:\*+|no artist|unknown( artist)?|various( artists)?|)$/i.test(c.name.trim())); // nomi che non sono una persona || names that are not a person
     o.companies = objs(o.companies).map((c) => ({ name: str(c.name), role: str(c.role) }));
+    o.artistIds = arr(o.artistIds).filter((x) => Array.isArray(x) && typeof x[0] === 'string' && typeof x[1] === 'string').slice(0, 600);
     o.aliases = arr(o.aliases).filter((x) => typeof x === 'string').slice(0, 30);
     o.mediaLinks = objs(o.mediaLinks).filter((x) => typeof x.url === 'string' && typeof x.service === 'string').slice(0, 12);
     o.formatsAll = objs(o.formatsAll).map((f) => ({ name: str(f.name), qty: str(f.qty), descriptions: arr(f.descriptions).filter((x) => typeof x === 'string'), text: str(f.text) }));
     o.physical = objs(o.physical).map((p) => ({ format: str(p.format), name: str(p.name), type: str(p.type), desc: str(p.desc), catno: str(p.catno), date: str(p.date), edition: str(p.edition) }));
-    o.tracks.forEach((t) => { t.artists = arr(t.artists).filter((x) => typeof x === 'string'); });
+    o.tracks.forEach((t) => {
+      t.artists = arr(t.artists).filter((x) => typeof x === 'string').map(str);
+      // "3.45" -> "3:45", "03:05" -> "3:05"
+      t.dur = t.dur.trim().replace(/^(\d{1,3})[.'](\d{2})$/, '$1:$2').replace(/^0+(?=\d+:\d{2}(?::\d{2})?$)/, '');
+    });
     return o;
   }
 
@@ -1306,7 +1383,7 @@
     if (desc.includes('Unofficial Release')) return { type: 'b', reason: 'non ufficiale su Discogs', sure: true };
     // "Mixed" = DJ mix solo se le tracce sono di artisti diversi; un disco di un solo artista a flusso continuo resta un album
     const RMx = releaseMode();
-    if (desc.includes('Mixed') && (D.various || RMx.mode === 'va' || RMx.trackArtists)) return { type: 'j', reason: say('"Mixed" su Discogs, artisti diversi', '"Mixed" on Discogs, different artists'), sure: true };
+    if (desc.includes('Mixed') && (D.various || RMx.mode === 'va' || RMx.manyArtists)) return { type: 'j', reason: say('"Mixed" su Discogs, artisti diversi', '"Mixed" on Discogs, different artists'), sure: true };
     if (desc.includes('Mixtape')) return { type: 'm', reason: '"Mixtape" su Discogs', sure: true };
     // compilation per Rym = materiale già uscito (oltre il 50%). Il tag Discogs sui V/A è poco affidabile:
     // V/A lungo = compilation salvo inediti dichiarati; V/A di 3-4 tracce = no, salvo "previously released" nelle note
@@ -1354,23 +1431,23 @@
     // vinile 7"/10"/12" che Discogs non indica come LP: fino a 3 tracce singolo; da 4 a 6 EP,
     // salvo durata totale oltre 30 minuti (album). I 12" da club superano spesso i 28 minuti di un album.
     if (fmt === 95 && ['7"', '10"', '12"'].includes(size) && !desc.includes('LP') && n <= 6) {
-      if (n <= 3) return few(size + ' non LP, ' + n + ' tracce, ' + mins);
+      if (n <= 3) return few(size + ' non LP, ' + n + (n === 1 ? ' traccia, ' : ' tracce, ') + mins);
       // gli EP possono durare 40 minuti e oltre (wiki "Release types" §2): album solo oltre i 45
       if (sum > 45 * 60) return { type: 's', reason: size + ' non LP, ' + n + ' tracce ma ' + mins, sure: false };
-      return { type: 'e', reason: size + ' non LP, ' + n + ' tracce, ' + mins, sure: false };
+      return { type: 'e', reason: size + ' non LP, ' + n + (n === 1 ? ' traccia, ' : ' tracce, ') + mins, sure: false };
     }
     if (n <= 3) {
       if (long) return { type: 's', reason: n + ' tracce ma ' + mins, sure: false };
-      return few(n + ' tracce, ' + mins);
+      return few(n + (n === 1 ? ' traccia, ' : ' tracce, ') + mins);
     }
     if (size === '7"' && n <= 4) return { type: 'e', reason: '7" con ' + n + ' tracce', sure: false };
     if (n <= 7) {
       // club: 4-6 tracce lunghe sono ancora un EP fino a 45 minuti
       const clubEp = isClub() && n <= 6 && sum <= 45 * 60;
-      if (long && !clubEp) return { type: 's', reason: n + ' tracce, ' + mins, sure: false };
-      return { type: 'e', reason: n + ' tracce, ' + mins, sure: false };
+      if (long && !clubEp) return { type: 's', reason: n + (n === 1 ? ' traccia, ' : ' tracce, ') + mins, sure: false };
+      return { type: 'e', reason: n + (n === 1 ? ' traccia, ' : ' tracce, ') + mins, sure: false };
     }
-    return { type: 's', reason: n + ' tracce, ' + mins, sure: false };
+    return { type: 's', reason: n + (n === 1 ? ' traccia, ' : ' tracce, ') + mins, sure: false };
   }
 
   // Titolo standard Rym per i singoli fisici (wiki "Release types" §4.1-4.2)
@@ -1465,7 +1542,7 @@
   }
 
   // sigle note scritte male sulla fonte ("Dj Tools", "Tv") → "DJ", "TV"; "80S" → "80s"
-  const TITLE_ACR = /^(Dj|Tv|Uk|Usa|Nyc|Ufo|Cd|Dvd|Bbc|Mtv|Vip|Bpm)$/;
+  const TITLE_ACR = /^(dj|tv|uk|usa|nyc|ufo|cd|dvd|bbc|mtv|vip|bpm)$/i;
   function capWord(token, isFirst, isLast, mode, flags) {
     const m = token.match(/^([^\p{L}\p{N}'’]*)(.*?)([^\p{L}\p{N}'’.&]*)$/u);
     // codici con numeri e trattino ("289-m", "CKD-289") restano come sono
@@ -1499,6 +1576,11 @@
         const adv = !nx || /^(by|home|over|through|down|up|out|and|&|or)$/i.test(nx.replace(/[^\p{L}&]/gu, ''));
         if (!prep && (!moves || adv)) return capWord(t, true, i === last, mode, []);
       }
+      // "I'm So Tired", "Not So Fast": "so" è avverbio; minuscolo solo quando vuol dire "perciò" ("... so I Can Breathe") || "so" is an adverb; lowercase only when it means "therefore"
+      if (CAP.lang === 'en' && pk === 'so' && prev != null) {
+        const nx = (tokens[words[words.indexOf(i) + 1]] || '').replace(/[^\p{L}']/gu, ''), pv = tokens[prev].replace(/[^\p{L}']/gu, '');
+        if (!/^(?:i|i'm|i'll|you|you'll|we|we'll|they|he|she|that|the|my|your)$/i.test(nx) || /^(?:and|not|is|are|was|be|why|ain't)$/i.test(pv)) return capWord(t, true, i === last, mode, []);
+      }
       return capWord(t, i === first, i === last, mode, flags);
     }).join('');
   }
@@ -1529,6 +1611,17 @@
   // Restano come sono: sigle (DJ, R.E.M.), camelcase, numeri romani, abbreviazioni (Op., Vol., St.) e il nome dell'artista.
   // I nomi propri non si possono riconoscere: vanno controllati a mano.
   const ACRONYMS_SAFE = new Set(['DJ', 'MC', 'TV', 'USA', 'UK', 'NYC', 'CD', 'DVD', 'LP', 'EP', 'BBC', 'MTV', 'VIP', 'UFO', 'USSR', 'R&B', 'BPM', 'SOS', 'FM']);
+  // la fonte scrive già "La canzone di Zaira" (minuscole vere nei titoli): le maiuscole interne sono nomi propri e restano || the source already writes real lowercase words in the titles: its inner capitals are proper names and stay
+  let keepInner = false;
+  function sourceSentence() {
+    let lowN = 0, upN = 0;
+    [D.title].concat((D.tracks || []).map((t) => t.title)).filter(Boolean).forEach((t) => {
+      const L = t.replace(/[^\p{L}]/gu, '');
+      if (L === L.toUpperCase() || L === L.toLowerCase() || langHint(t).en) return;
+      t.split(/\s*[-–—:?!()"“”\[\]\/]\s*/).forEach((seg) => seg.split(/\s+/).slice(1).forEach((w) => { const m = w.match(/^\p{L}{5,}$/u); if (m) { if (w === w.toLowerCase()) lowN++; else if (/^\p{Lu}\p{Ll}+$/u.test(w)) upN++; } }));
+    });
+    return lowN >= 3 && lowN / (lowN + upN) >= 0.7;
+  }
   function sentencePiece(p, isFirst, mode) {
     if (!/\p{L}/u.test(p)) return p;
     if (isCode(p)) return p;
@@ -1540,26 +1633,40 @@
     if (mode === 'mixed' && /^\p{Lu}\p{Ll}{0,3}\.$/u.test(p)) return p;                           // Op., Vol., St., Nr.
     if (mode !== 'mixed' && ACRONYMS_SAFE.has(p.toUpperCase())) return p.toUpperCase();
     if (mode === 'upper' && p.length >= 2 && ROMAN.test(p)) return p;                              // II, IV
+    if (keepInner && mode === 'mixed' && /^\p{Lu}\p{Ll}{2,}$/u.test(p)) return p;
     const low = p.toLowerCase();
     return isFirst ? capFirst(low, 'lower') : low;
   }
   // nomi propri riconoscibili (titoli italiani): regioni, città, Stati, nomi di persona comuni; escluse le parole ambigue (Prato, Rosa, Marina, Pace…)
   const PROPER = {
     it: 'Abruzzo|Basilicata|Calabria|Campania|Emilia|Romagna|Emilia-Romagna|Friuli|Venezia Giulia|Friuli Venezia Giulia|Lazio|Liguria|Lombardia|Molise|Piemonte|Puglia|Sardegna|Sicilia|Toscana|Trentino|Alto Adige|Umbria|Valle d\'Aosta|Veneto|Salento|Irpinia|Cilento|Brianza|Maremma|Langhe|Barbagia|Gallura|Ciociaria|Lucania|Carnia|Italia|Europa|Africa|America|Asia|Oceania|Australia|Francia|Spagna|Germania|Inghilterra|Grecia|Turchia|Russia|Cina|Giappone|India|Brasile|Argentina|Messico|Cuba|Egitto|Marocco|Tunisia|Algeria|Libia|Albania|Portogallo|Svizzera|Austria|Belgio|Olanda|Irlanda|Scozia|Svezia|Norvegia|Finlandia|Danimarca|Islanda|Polonia|Ungheria|Romania|Bulgaria|Jugoslavia|Serbia|Croazia|Slovenia|Bosnia|Palestina|Israele|Libano|Siria|Iran|Iraq|Afghanistan|Vietnam|Corea|Cile|Bolivia|Venezuela|Colombia|Canada|Etiopia|Eritrea|Somalia|Nigeria|Senegal|Congo|Sudafrica|Kenya|Angola|Mozambico|Parigi|Londra|Berlino|Madrid|Lisbona|Vienna|Mosca|Atene|Praga|Varsavia|Budapest|Bruxelles|Amsterdam|Dublino|Stoccolma|Oslo|Copenaghen|Helsinki|Istanbul|Gerusalemme|Beirut|Damasco|Baghdad|Teheran|Cairo|Tunisi|Algeri|Pechino|Tokyo|Belgrado|Zagabria|Tirana|Bucarest|Kiev|Avana|Sarajevo|Abruzzi|Agrigento|Alessandria|Ancona|Aosta|Arezzo|Ascoli Piceno|Asti|Avellino|Bari|Barletta|Belluno|Benevento|Bergamo|Biella|Bologna|Bolzano|Brescia|Brindisi|Cagliari|Caltanissetta|Campobasso|Caserta|Catania|Catanzaro|Chieti|Como|Cosenza|Cremona|Crotone|Cuneo|Enna|Ferrara|Firenze|Foggia|Forlì|Frosinone|Genova|Gorizia|Grosseto|Imperia|Isernia|La Spezia|Lecce|Lecco|Livorno|Lucca|Macerata|Mantova|Matera|Messina|Milano|Modena|Monza|Napoli|Novara|Nuoro|Oristano|Padova|Palermo|Parma|Pavia|Perugia|Pesaro|Pescara|Piacenza|Pisa|Pistoia|Pordenone|Ragusa|Ravenna|Reggio Calabria|Reggio Emilia|Rieti|Rimini|Roma|Rovigo|Salerno|Sassari|Savona|Siena|Siracusa|Sondrio|Taranto|Teramo|Terni|Torino|Trapani|Trento|Treviso|Trieste|Udine|Varese|Venezia|Verbania|Vercelli|Verona|Vibo Valentia|Vicenza|Viterbo|Urbino|Cesena|Andria|Trani|Amalfi|Positano|Sorrento|Capri|Ischia|Procida|Lampedusa|Pantelleria|Taormina|Gela|Marsala|Caltagirone|Tevere|Arno|Adige|Piave|Etna|Vesuvio|Alpi|Appennini|Dolomiti|Gesù|Cristo|Madonna|Natale|Pasqua|Ferragosto|Giovanni|Giuseppe|Antonio|Mario|Luigi|Francesco|Angelo|Vincenzo|Pietro|Salvatore|Carlo|Franco|Domenico|Bruno|Paolo|Michele|Giorgio|Aldo|Sergio|Luciano|Roberto|Marco|Andrea|Stefano|Luca|Alessandro|Massimo|Davide|Matteo|Lorenzo|Nicola|Enrico|Alberto|Fabrizio|Claudio|Maurizio|Giacomo|Riccardo|Simone|Filippo|Emilio|Tommaso|Gianni|Peppino|Totò|Nino|Rocco|Gino|Pino|Beppe|Mimmo|Tonino|Carmine|Gennaro|Ciro|Raffaele|Gaetano|Pasquale|Sandro|Renato|Ugo|Guido|Dario|Fabio|Piero|Gigi|Lucio|Federico|Leonardo|Ettore|Achille|Umberto|Vittorio|Corrado|Arturo|Ernesto|Giuliano|Rino|Turi|Saro|Maria|Anna|Giuseppina|Angela|Giovanna|Teresa|Lucia|Carmela|Caterina|Francesca|Antonietta|Carla|Elena|Concetta|Rita|Franca|Paola|Laura|Giulia|Sara|Chiara|Martina|Valentina|Silvia|Elisa|Federica|Alessandra|Barbara|Cristina|Monica|Daniela|Roberta|Patrizia|Simona|Emma|Sofia|Alice|Beatrice|Nina|Lina|Mimì|Marisa|Luisa|Graziella|Giorgia|Ornella|Gina|Lisa|Carmen|Rosalia|Agata|Assunta|Nannina|Marianna|Giulietta|Romeo|Pinocchio|Garibaldi|Mazzini|Dante|Petrarca|Leopardi|Manzoni|Verdi|Puccini|Rossini'.split('|'),
-    all: 'New York|Los Angeles|San Francisco|Buenos Aires|Rio de Janeiro|Hong Kong|Tel Aviv|Las Vegas|New Orleans'.split('|')
+    it2: 'Marinella|Zaira|Mediterraneo|Adriatico|Tirreno|Trastevere|Testaccio|Garbatella|Lambrate|Quarto Oggiaro|Corvetto|Porta Romana|Porta Venezia|San Siro|Posillipo|Mergellina|Scampia|Forcella|Ballarò|Mondello|Sanremo|San Remo|Riccione|Viareggio|Versilia|Portofino|Cesenatico|Jesolo|Marghera|Mestre|Murano|Burano|Stromboli|Panarea|Favignana|Gargano|Aspromonte|Cefalù|Ortigia|Lago Maggiore|Lago di Garda|Lago di Como|Tanaro|Ticino|Isonzo|Buenos Aires|Nuova York|Barcellona|Siviglia|Marsiglia|Nizza|Ginevra|Zurigo|Amburgo|Edimburgo|Città del Messico|Rio|Hiroshima|Nagasaki|Marilena|Loredana|Mariù|Rosina|Teresina|Carolina|Eleonora|Ilaria|Irene|Michela|Ivana|Milena|Pamela|Samantha|Sabrina|Tatiana|Claudia|Flavia|Fulvia|Giuditta|Ofelia|Desdemona|Beatrice|Edoardo|Manuel|Samuele|Gabriele|Daniele|Emanuele|Raffaella|Gianna|Pippo|Ulisse|Penelope|Orfeo|Euridice|Icaro|Narciso'.split('|'),
+    fr: 'France|Paris|Marseille|Lyon|Toulouse|Nantes|Strasbourg|Montpellier|Bordeaux|Rennes|Toulon|Grenoble|Avignon|Nîmes|Biarritz|Brest|Saint-Tropez|Saint-Germain|Saint-Denis|Saint-Malo|Bretagne|Normandie|Provence|Alsace|Lorraine|Corse|Bourgogne|Auvergne|Camargue|Picardie|Montmartre|Montparnasse|Pigalle|Belleville|Ménilmontant|Barbès|Champs-Élysées|Notre-Dame|Garonne|Méditerranée|Atlantique|Bruxelles|Belgique|Genève|Suisse|Québec|Montréal|Canada|Acadie|Louisiane|Europe|Afrique|Amérique|Asie|Océanie|Italie|Rome|Venise|Naples|Milan|Sicile|Espagne|Madrid|Barcelone|Séville|Andalousie|Portugal|Lisbonne|Angleterre|Londres|Irlande|Dublin|Écosse|Allemagne|Berlin|Autriche|Pologne|Varsovie|Russie|Moscou|Grèce|Athènes|Turquie|Istanbul|Égypte|Le Caire|Algérie|Alger|Tunisie|Tunis|Maroc|Casablanca|Marrakech|Tanger|Sénégal|Dakar|Abidjan|Bamako|Kinshasa|Congo|Cameroun|Haïti|Guadeloupe|Martinique|Tahiti|Japon|Tokyo|Pékin|Shanghai|Inde|Vietnam|Saïgon|Brésil|Argentine|Mexique|Cuba|La Havane|Jamaïque|Californie|Hollywood|Broadway|Manhattan|Harlem|Chicago|Dieu|Jésus|Christ|Noël|Pâques|Marie|Jean|Paul|Jacques|Michel|Philippe|Nicolas|François|Françoise|Claude|Louis|Louise|Henri|Charles|Georges|Émile|Antoine|Julien|Julie|Juliette|Sophie|Camille|Isabelle|Catherine|Hélène|Nathalie|Sylvie|Monique|Brigitte|Valérie|Véronique|Céline|Mathilde|Madeleine|Manon|Lola|Lucie|Alice|Emma|Léa|Chloé|Élise|Anne|Jeanne|Suzanne|Thérèse|Gabrielle|Joséphine|Alexandre|Laurent|Marcel|Marcelle|Fernande|Germaine|Yvonne|Napoléon|Verlaine|Rimbaud|Baudelaire'.split('|'),
+    es: 'España|Madrid|Barcelona|Sevilla|Granada|Valencia|Málaga|Cádiz|Córdoba|Bilbao|Zaragoza|Toledo|Salamanca|Galicia|Asturias|Andalucía|Cataluña|Euskadi|Navarra|Aragón|Canarias|Mallorca|Ibiza|Tenerife|Triana|Sacromonte|México|Guadalajara|Veracruz|Jalisco|Michoacán|Oaxaca|Tijuana|Acapulco|Monterrey|Chihuahua|Sinaloa|Durango|Zacatecas|Puebla|Yucatán|Chiapas|Tepito|Cuba|La Habana|Matanzas|Puerto Rico|San Juan|Santo Domingo|Santiago|Colombia|Bogotá|Medellín|Cali|Cartagena|Barranquilla|Venezuela|Caracas|Maracaibo|Argentina|Tucumán|Mendoza|Patagonia|Chile|Valparaíso|Perú|Cusco|Ayacucho|Bolivia|Ecuador|Guayaquil|Paraguay|Asunción|Uruguay|Montevideo|Panamá|Costa Rica|Nicaragua|Managua|Honduras|El Salvador|Guatemala|América|Europa|África|Asia|Latinoamérica|Brasil|Francia|París|Italia|Roma|Londres|Inglaterra|Alemania|Berlín|Portugal|Lisboa|Rusia|Moscú|Japón|Tokio|Marruecos|Tánger|Egipto|Jerusalén|Israel|Palestina|Amazonas|Los Andes|Mediterráneo|El Caribe|Dios|Jesús|Cristo|Jesucristo|Navidad|María|José|Juan|Pedro|Pablo|Luis|Carlos|Miguel|Manuel|Antonio|Francisco|Fernando|Rafael|Javier|Jorge|Alejandro|Diego|Andrés|Ramón|Enrique|Ricardo|Roberto|Eduardo|Alberto|Tomás|Joaquín|Sergio|Raúl|Pancho|Carmen|Lola|Ana|Isabel|Teresa|Elena|Lucía|Sofía|Carolina|Cristina|Marta|Laura|Patricia|Gabriela|Adela|Adelita|Magdalena|Guadalupe|Juana|Rosita|Macarena|Catalina|Mariana|Valentina|Camila|Julia|Bárbara|Zapata|Che Guevara|Quijote|Pachamama'.split('|'),
+    pt: 'Brasil|Portugal|Lisboa|Coimbra|Braga|Alfama|Algarve|Alentejo|Açores|Tejo|Rio de Janeiro|Bahia|São Paulo|Ipanema|Copacabana|Leblon|Portela|Pernambuco|Recife|Olinda|Ceará|Maranhão|Piauí|Paraíba|Amazonas|Amazônia|Pará|Minas Gerais|Belo Horizonte|Brasília|Goiás|Paraná|Santa Catarina|Porto Alegre|Rio Grande do Sul|São Francisco|Angola|Luanda|Benguela|Moçambique|Maputo|Cabo Verde|Mindelo|Guiné|África|Europa|América|Ásia|França|Paris|Itália|Roma|Espanha|Madrid|Inglaterra|Londres|Alemanha|Berlim|Rússia|Japão|Tóquio|Índia|Argentina|Cuba|Deus|Jesus|Cristo|Iemanjá|Oxum|Ogum|Xangô|Oxalá|Oxóssi|Iansã|Maria|João|José|Antônio|António|Pedro|Paulo|Carlos|Luiz|Luís|Francisco|Chico|Manuel|Miguel|Fernando|Ricardo|Roberto|Eduardo|Rafael|Tiago|Joana|Ana|Isabel|Teresa|Helena|Luíza|Carolina|Gabriela|Januária|Iracema|Conceição|Severina|Bárbara|Jorge|Zumbi'.split('|'),
+    nl: 'Nederland|Holland|Amsterdam|Rotterdam|Den Haag|Scheveningen|Utrecht|Eindhoven|Groningen|Maastricht|Nijmegen|Arnhem|Haarlem|Delft|Breda|Tilburg|Brabant|Limburg|Friesland|Zeeland|Texel|België|Vlaanderen|Antwerpen|Brussel|Gent|Brugge|Leuven|Oostende|Duitsland|Berlijn|Parijs|Frankrijk|Londen|Engeland|Spanje|Italië|Rome|Europa|Afrika|Amerika|Azië|Rusland|Moskou|Suriname|Paramaribo|Curaçao|Aruba|Indonesië|Jezus|Sinterklaas|Kerstmis|Johanna|Annie|Willem|Hendrik|Maria|Marie|Pieter'.split('|'),
+    de: 'Deutschland|Berlin|Hamburg|München|Köln|Frankfurt|Leipzig|Dresden|Düsseldorf|Stuttgart|Kreuzberg|Österreich|Wien|Salzburg|Schweiz|Zürich|Basel|Europa|Afrika|Amerika|Asien|Italien|Rom|Venedig|Spanien|Frankreich|Paris|London|England|Russland|Moskau|Prag|Tokio|Japan|China|Gott|Jesus|Weihnachten|Maria|Anna|Peter|Hans|Lili Marleen'.split('|'),
+    all: 'Café del Mar|Cafe del Mar|New York|Los Angeles|San Francisco|San Diego|Santa Monica|Santa Fe|Buenos Aires|Rio de Janeiro|Hong Kong|Tel Aviv|Las Vegas|New Orleans|Berlin|Tokyo|Istanbul|Madrid|Barcelona|Amsterdam|Chicago|Detroit|Memphis|Manhattan|Brooklyn|Harlem|Hollywood|Broadway|California|Texas|Miami|Boston|Philadelphia|Kingston|Jamaica|Cuba|Casablanca|Marrakech|Dakar|Congo|Angola|Vietnam|Shanghai|Bangkok|Ibiza|Kinshasa|Lagos|Kyoto|Osaka|Hiroshima|Nagasaki|Sarajevo|Budapest|Bahia|Copacabana|Ipanema|Caracas|Bogotá|Montevideo|Babylon|Zanzibar'.split('|')
   };
   const PROPER_RE = {};
+  // paese del disco -> lingua dei nomi, per i titoli "non inglesi" senza lingua precisa || country of the record -> language of the names
+  const NAME_LANG = [[/\b(Italy|San Marino)\b/, 'it'], [/\b(France|Belgium|Switzerland|Canada|Senegal|Haiti)\b/, 'fr'], [/\b(Spain|Mexico|Argentina|Chile|Colombia|Peru|Venezuela|Uruguay|Cuba|Ecuador|Bolivia|Paraguay|Puerto Rico|Dominican Republic|Guatemala|Costa Rica|Panama)\b/, 'es'], [/\b(Brazil|Portugal|Angola|Mozambique|Cape Verde)\b/, 'pt'], [/\bNetherlands\b/, 'nl']];
   function properNouns(text, lang) {
-    // elenco italiano per i titoli in italiano, o "non inglesi" su un disco italiano
-    const key = lang === 'it' || (!['es', 'pt', 'fr', 'nl', 'tr', 'id', 'tl', 'ru'].includes(lang) && /\bItaly\b/.test(D.country || '')) ? 'it' : 'all';
+    // elenco della lingua del titolo, o del paese del disco per i titoli "non inglesi"
+    const key = PROPER[lang] && lang !== 'all' ? lang : (['tr', 'id', 'tl', 'ru'].includes(lang) ? 'all' : (NAME_LANG.find(([re]) => re.test(D.country || '')) || [0, 'all'])[1]);
     if (!PROPER_RE[key]) {
-      const list = (key === 'it' ? PROPER.it.concat(PROPER.all) : PROPER.all).sort((a, b) => b.length - a.length);
+      const list = (key === 'all' ? PROPER.all : PROPER[key].concat(key === 'it' ? PROPER.it2 : [], PROPER.all)).sort((a, b) => b.length - a.length);
       PROPER_RE[key] = { re: new RegExp('(^|[^\\p{L}])(' + list.map(escRe).join('|') + ')(?=$|[^\\p{L}])', 'giu'), map: new Map(list.map((n) => [n.toLowerCase(), n])) };
     }
     const P = PROPER_RE[key];
     text = text.replace(P.re, (all, pre, name) => pre + (P.map.get(name.toLowerCase()) || name));
     // santi: "santa chiara" -> "Santa Chiara" quando il nome è riconosciuto
     if (key === 'it') text = text.replace(/(^|[^\p{L}])(san|santa|santo|santi|sant['’])(\s*)(?=\p{Lu})/gu, (all, pre, s, sp) => pre + s.charAt(0).toUpperCase() + s.slice(1) + sp);
+    // "santa maría", "são joão", "saint-jean"; fiumi col nome di una parola comune: "il Po", "la Seine" || rivers named like a common word
+    if (key === 'es') text = text.replace(/(^|[^\p{L}])(san|santa|santo)(\s+)(?=\p{Lu})/gu, (all, pre, s, sp) => pre + s.charAt(0).toUpperCase() + s.slice(1) + sp);
+    if (key === 'pt') text = text.replace(/(^|[^\p{L}])(são|santa|santo)(\s+)(?=\p{Lu})/gu, (all, pre, s, sp) => pre + s.charAt(0).toUpperCase() + s.slice(1) + sp);
+    if (key === 'fr') text = text.replace(/(^|[^\p{L}])(sainte?)([\s-]+)(\p{L})/gu, (all, pre, s, sp, c) => (sp === '-' || /\p{Lu}/u.test(c) ? pre + s.charAt(0).toUpperCase() + s.slice(1) + sp + c.toUpperCase() : all)).replace(/(^|\s)(la|en) seine(?=$|[^\p{L}])/giu, '$1$2 Seine');
+    if (key === 'it') text = text.replace(/(^|\s)(il|del|dal|sul|nel|al) po(?=$|[^\p{L}'’])/giu, '$1$2 Po');
     return text;
   }
   function capSentence(str, protect, lang) {
@@ -1573,9 +1680,10 @@
     let text = parts.map((seg, i) => {
       if (i % 2) return seg;
       let first = true;
-      return seg.split(/(\s+)/).map((tok) => {
+      return seg.split(/(\s+)/).map((tok, ti, toks) => {
         if (!/[\p{L}\p{N}]/u.test(tok)) return tok;
         const m = tok.match(/^([^\p{L}\p{N}'’]*)(.*?)([^\p{L}\p{N}'’.&]*)$/u);
+        if (/^[IVX]$/.test(m[2]) && !first && mode !== 'lower' && !toks.slice(ti + 1).some((x) => /[\p{L}\p{N}]/u.test(x))) return tok; // "Studio I": numero romano in fondo || Roman numeral at the end
         if (/\d/.test(m[2]) && m[2].includes('-') && !/^\d+-\d+$/.test(m[2])) { first = false; return tok; }
         const out = m[2].split('-').map((p, k) => sentencePiece(p, first && k === 0, mode)).join('-');
         first = false;
@@ -1610,6 +1718,10 @@
   // tedesco (wiki "Non-English capitalization" §5.5): maiuscola alla prima parola di ogni sezione e ai sostantivi riconoscibili (dopo articoli, possessivi, "'s", aggettivi in -isch; suffissi -ung, -heit…); il resto come sulla fonte
   const DE_ART = new Set("der die das den dem des ein eine einen einem einer eines mein meine meinen meinem meiner dein deine deinen deinem sein seine seinen seinem ihr ihre ihren ihrem unser unsere unseren euer eure kein keine keinen keinem jeder jede jedes jeden dieser diese dieses diesen alle zum zur im am vom beim ins de dat en up'n".split(' '));
   const DE_NOUN = /\p{L}{2,}(ung|heit|keit|schaft|tion|tät|nis|tum|ling|lein|ismus)(en|e|s|se)?$/u;
+  // parole tedesche che non sono sostantivi: su una fonte con ogni parola maiuscola si abbassano solo queste, le altre restano || German words that are not nouns: when the source capitalizes every word only these are lowered
+  const DE_SMALL = new Set("und oder aber doch nicht ist sind war waren bin bist hat habe haben hast hatte wird werden wurde kann kannst können muss musst müssen will willst wollen soll sollst sollen darf mag möchte ich du er sie es wir ihr mich dich sich uns euch mir dir ihm ihnen wer was wie wo wann warum wenn weil dass daß ob als nach auf aus bei mit von vor zu zwischen über unter durch für gegen ohne um bis seit hinter neben an ab hier da dort dann nun jetzt immer nie nur noch schon sehr so auch mehr heute gestern wieder danach davor allein zusammen gibt geht gehen kommt komm kommen lass lasst sag sagt mach macht machen steht stehen lebt liebt tanzt weiß bleibt bleib".split(' '));
+  // sostantivi comuni, anche quando la fonte li scrive minuscoli || common nouns, even when the source writes them in lowercase
+  const DE_NOUNS = new Set('lied lieder musik himmel sonne mond stern sterne feuer wasser straße stadt haus häuser tür fenster herz auge augen träume traum tod krieg frieden freiheit welt zeit nacht nächte tag tage wald meer berg wind regen schnee eis licht schatten mann frau kind kinder mutter vater bruder schwester könig königin engel teufel gott seele blut hand hände kopf mund wort worte stimme klang ton maschine auto zug bahn autobahn garten blume blumen baum bäume vogel vögel hund katze sommer winter frühling herbst morgenrot abend heimat'.split(' '));
   function capGerman(str, protect) {
     const src = str || '';
     const words = src.split(/\s+/).filter((w) => /\p{L}{2,}/u.test(w));
@@ -1633,13 +1745,22 @@
         const pv = bare(ws[j - 1]), nx = bare(ws[j + 1]);
         const b = bare(k);
         if (DE_ART.has(b)) return w;
+        if (titled) {
+          // "Eine Kleine Nachtmusik": aggettivo tra l'articolo e il sostantivo || adjective between the article and the noun
+          const part = (x) => /^ge\p{L}{3,}(?:t|en)$/u.test(x) && /(?:^|\s)(?:ist|sind|war|waren|bin|bist|hat|habe|haben|hast|wird|wurde)(?=\s)/i.test(seg); // "ist ... gefallen"
+          const plainNoun = nx && !DE_ART.has(nx) && !DE_SMALL.has(nx) && !(part(nx) && k === ws[ws.length - 2]);
+          if (DE_SMALL.has(b) || (DE_ART.has(pv) && plainNoun && /(?:e|en|er|es|em)$/.test(b) && !DE_NOUN.test(b))) return w;
+          if ((part(b) && !nx) || /^(?:ich|du|er|wir|ihr|man)$/.test(pv)) return w; // participio in fondo; verbo dopo il pronome || participle at the end; verb after the pronoun
+          return up1(w);
+        }
         // dopo un articolo/possessivo: sostantivo, salvo che dopo venga un altro articolo (allora è un verbo: "de hät en Thaler")
         if (DE_ART.has(pv) && (!DE_ART.has(nx) || /[,;.]$/.test(t))) return up1(w);
         if (/'s$/.test(pv) || /isch(e|en|er|es|em)?$/.test(pv)) return up1(w);
-        if (DE_NOUN.test(b)) return up1(w);
+        if (DE_NOUN.test(b) || DE_NOUNS.has(b)) return up1(w);
         return w;
       }).join('');
     }).join('');
+    text = properNouns(text, 'de');
     (protect || []).forEach((name) => {
       if (!name || name.length < 3 || isVarious(name)) return;
       text = text.replace(new RegExp('(^|[^\\p{L}])(' + escRe(name) + ')(?=$|[^\\p{L}])', 'giu'), (all, pre) => pre + capName(name));
@@ -1660,7 +1781,17 @@
     id: 'yang dan di ke dari aku kau kamu cinta untuk dengan tak tidak ini itu ada kita hati malam',
     tl: 'ang ng sa mga ko mo ikaw ako kita hindi pag-ibig mahal puso gabi'
   };
-  const LANG_SETS = Object.fromEntries(Object.entries(LANG_WORDS).map(([k, v]) => [k, new Set(v.split(' '))]));
+  // altre parole comuni nei titoli: con poche tracce bastano a capire la lingua, titolo per titolo || more common title words: with few tracks they are enough to tell the language, title by title
+  const MORE_WORDS = {
+    de: 'klein kleine kleiner kleines licht hier morgen dag wir war sein mein dein himmel sonne mond sterne feuer wasser straße stadt haus tür fenster herz augen träume traum leben tod krieg frieden freiheit welt zeit lied tanz tanzen musik nach reise danach wieder immer nie alles nichts jetzt heute gestern',
+    en: 'come fine boat nights light lights dark darkness black white blue green golden silver deep river rain storm thunder fire ice snow sun moon star stars sky earth world dream dreams dreaming dreamer sleep morning evening midnight sunrise sunset summer spring autumn road street city town home house room door window wall bridge train drive driving ride riding running walk walking dance dancing dancer song songs sound sounds rhythm groove beats soul body mind hands eye face head blood bone skin kiss touch feel feeling feelings loving lover lovers friend friends people children child boys girls woman women lady king queen devil ghost ghosts shadow shadows mirror memory memories truth lies lost found broken break breaking fall falling rise rising burn burning shine shining fly flying free freedom wild crazy mad bad good better best new old young first second third ending beginning stop wait waiting stay leave leaving gone going coming comes always forever away closer behind beyond between through without within inside outside around across along another every everything everybody nothing something someone nobody somebody together tonight today tomorrow yesterday believe know think thinking tell talk talking speak hear heard look looking watch watching find give bring hold holding lose losing fight fighting kill killing living life dead death dying alive power strange stranger sweet little short high hot cold warm hard soft easy slow fast quiet loud empty true same beautiful pretty ugly happy sad sorry thank thanks please hello goodbye farewell welcome money work working play playing journey travel island mountain valley forest tree trees flower flowers garden fields ocean beach wave waves stone stones steel gold glass bird birds dog dogs cats horse wolf snake fish would could should might must need want wants wont didnt doesnt isnt youre theyre thats whats theres ive lets him them their these those which while where than too very much many some any enough really maybe perhaps because before after until since during against both each few other own such about coffee water game games number nine seven eight five ten',
+    it: 'te tè me no come fine male pace due sole mare cielo terra luna stella stelle vento pioggia neve fuoco acqua fiume montagna montagne strada strade città casa porta finestra mattina mattino giorno giorni sera sere notti domani ieri oggi estate inverno primavera autunno amore amori amare amica amiche amico amici donna donne uomo uomini bambino bambini bambina ragazzo ragazzi ragazza ragazze mamma papà figlio figli figlia fratello sorella padre madre angelo angeli diavolo dio mano mani occhi occhio bocca testa sangue corpo anima pelle bacio baci baciami voce voci parole parola canzone canzoni musica danza ballo ballare balla sogno sogni sognare sognando dormire morte morire morto vivere viva nascere guerra libertà libero libera verità bugia bugie silenzio rumore ombra ombre luce luci buio nero nera bianco bianca rosso rossa azzurro azzurra verde giallo piccolo piccola bello bella bellissima brutto nuovo nuova vecchio vecchia prima ultimo ultima soli tutto tutti tutta tutte niente nulla qualcosa qualcuno nessuno ogni altro altra senza dopo mai forse così bene quale quanto quanta dove qui qua dentro fuori sopra sotto poi però anche proprio quasi siamo siete hanno abbiamo ero eri sarà sarò voglio vuoi vuole posso puoi può fai fatto dimmi dici detto vado vai andare andiamo vieni venire torna tornare torno resta restare lascia lasciami guarda guardami senti sentire sento ascolta penso pensare credo amo noi voi loro lei lui questi quello quella quel quei quelli dal dalla dalle dai sul sulla sulle sui col ad ed mille treno mondo tempo viaggio viaggi giù stai sta cera perduto perduta persa lontano lontana vicino insieme triste dolce amaro addio ciao buongiorno buonanotte grazie scusa storia storie ricordi ricordo ricordati paura rabbia follia festa domenica lunedì sabato gennaio febbraio marzo aprile maggio giugno luglio settembre ottobre novembre dicembre gli lettera nostro nostra nostri suo sua rosa piazza chitarra',
+    es: 'me no a sin digas sol aquí allí ahora siempre nunca jamás nada todo todos toda todas alguien nadie algo quiero quieres quiere puedo puede tengo tienes tiene voy vas vamos ven dame dime digas dices dile mira mírame escucha corazones ojos boca mano manos sangre cuerpo alma piel beso besos bésame voz palabra palabras canción canciones cantar cantando baile bailar baila bailando sueño sueños soñar dormir muerte morir muerto vivir guerra paz libertad verdad mentira mentiras silencio sombra sombras luz oscuridad negro negra blanco blanca rojo roja azul verde amarillo pequeño pequeña bonito bonita linda lindo nuevo nueva viejo vieja primero primera último última cielo mar tierra luna estrella estrellas viento lluvia nieve fuego agua río montaña calle ciudad casa puerta ventana mañana día días noches tarde ayer hoy verano invierno otoño mujer mujeres hombre hombres niño niña niños muchacho muchacha amigo amiga amigos madre padre hijo hija hermano hermana reina ángel diablo dios santo porque cuando cuándo cómo dónde donde quién quien qué mí tú él ella ellos nosotros usted este esta esto ese esa eso aquel aquella mis tus sus nuestro nuestra muy mucho mucha poco después antes hasta desde entre hacia sobre otra otro vez estoy estás está están somos eres hay había volver vuelve vuelvo adiós hola gracias perdón feliz triste loco loca locura fiesta domingo sábado mundo tiempo viaje lejos cerca juntos perdido perdida olvidar olvido recuerdo recuerdos miedo llorar llorona lágrimas enero febrero unos unas aunque mío mía',
+    fr: 'me on si ciel terre lune étoile étoiles vent pluie neige feu eau rivière montagne rue ville maison porte fenêtre matin soir jour jours nuits demain hier aujourdhui été hiver printemps automne amours aimer aime taime homme hommes femme femmes enfant enfants garçon fille filles ami amis amie mère père fils frère soeur sœur roi reine ange anges diable dieu mains yeux oeil œil bouche tête sang corps âme peau baiser baisers voix mot mots chanson chansons chanter chante danse danser rêve rêves rêver dormir mort mourir vivre vivant guerre paix liberté vérité mensonge bruit ombre ombres lumière noir noire blanc blanche rouge bleu bleue vert verte jaune petite petit beau belle nouveau nouvelle vieux vieille premier première dernier dernière seul seule tout tous toute toutes rien quelque personne chaque autre autres sans après avant jamais toujours ainsi bien quand où comment pourquoi parce dedans dehors contre vers aussi presque mais sommes êtes ont avons avez était étais sera veux veut peux peut faire fait vais allons viens venir reviens revenir reste rester laisse laissez regarde écoute crois ça cette cet ces leur leurs notre votre elle elles ils moi toi lui monde temps voyage vie loin près ensemble heureux heureuse triste doux douce adieu bonjour bonsoir merci histoire histoires souvenir souvenirs peur folie fête dimanche lundi samedi janvier février avril mai juin juillet août septembre octobre décembre cœur coeur fou folle lettre',
+    pt: 'me no a não sim você vocês nós eles elas ele ela isso isto aquele aquela esse essa meus minhas teu tua seu sua nosso nossa sem pra pro quando onde quem qual porque muito muita pouco tudo nada todo todos alguém ninguém sempre nunca já agora aqui hoje ontem amanhã manhã noite noites dia dias tarde céu mar terra lua estrela estrelas vento chuva neve fogo água rio montanha rua cidade casa porta janela verão inverno primavera outono mulher mulheres homem homens menino menina criança moça rapaz amigo amiga mãe pai filho filha irmão rei rainha anjo diabo deus mão mãos olhos olhar boca cabeça sangue corpo alma pele beijo beijos voz palavra palavras canção cantar canta samba dança dançar sonho sonhos sonhar morte morrer viver guerra paz liberdade verdade mentira silêncio sombra luz escuridão preto preta branco branca vermelho azul verde amarelo pequeno pequena bonito bonita lindo linda novo velho velha primeiro último só sozinho saudade saudades tristeza alegria felicidade feliz mundo tempo viagem longe perto juntos perdido adeus olá obrigado história lembrança medo loucura festa domingo sábado vou vem vamos quero quer pode fazer faz diz dizer volta voltar fica ficar deixa sou és está estou foi às aos nos nas pelo pela barquinho águas garota chega março',
+    nl: 'me wij hij zij ons onze deze dit dat die als maar ook nog geen wel naar uit bij door tot zonder tussen onder achter alles niets iets iemand niemand altijd nooit weer daar waar wie waarom hoe dag dagen morgen avond zon maan ster sterren lucht vuur regen regent wind straat stad huis deur raam zomer lente herfst vrouw vrouwen kinderen jongen meisje vriend vrienden moeder vader zoon dochter broer koning koningin duivel ogen mond hoofd bloed lichaam ziel huid kus woord woorden lied liedje liedjes muziek dans dansen droom dromen slapen leven sterven oorlog vrede vrijheid waarheid stilte licht donker zwart wit rood blauw groen geel groot kleine mooi mooie nieuw nieuwe oud oude eerste laatste alleen samen liefde lief verliefd wereld tijd reis dichtbij gelukkig beetje bent heb hebt heeft hebben gaat gaan kom komt komen blijf'
+  };
+  const LANG_SETS = Object.fromEntries(Object.entries(LANG_WORDS).map(([k, v]) => [k, new Set((v + ' ' + (MORE_WORDS[k] || '')).split(' '))]));
   const LANG_NAME = { en: 'inglese', it: 'italiano', es: 'spagnolo', fr: 'francese', de: 'tedesco', pt: 'portoghese', nl: 'olandese', ru: 'russo', tr: 'turco', id: 'indonesiano', tl: 'filippino', zz: 'scrittura non latina', xx: 'non inglese' };
   // nomi delle lingue per il campo "Languages" di Rym (elenco ISO 639-1 in inglese)
   const RYM_LANG = { en: 'English', it: 'Italian', es: 'Spanish', fr: 'French', de: 'German', pt: 'Portuguese', nl: 'Dutch', ru: 'Russian', tr: 'Turkish', id: 'Indonesian', tl: 'Tagalog' };
@@ -1696,6 +1827,29 @@
   // lingua solo se ci sono indizi forti (scrittura, lettere tipiche, almeno 2 parole riconosciute)
   // parole per la lingua: senza sigle puntate ("N.W.O." non è "o" portoghese)
   const langWords = (text) => (text || '').toLowerCase().replace(/(?:\p{L}\.){2,}\p{L}?\.?/gu, ' ').replace(/[’]/g, "'").replace(/(^|\s)(o|n)'(?=\s|$)|'n'/g, ' ').replace(/'/g, '').split(/[^\p{L}]+/u).filter(Boolean);
+  // "L'amour", "dell'inverno": conta anche la parola dopo l'articolo || the word after the article counts too
+  const elided = (text) => [...String(text || '').toLowerCase().replace(/[’]/g, "'").matchAll(/(?:^|[^\p{L}'])(?:l|d|dell|all|nell|sull|dall|un|quest|qu|j|n|c|s|m|t)'(\p{L}{3,})/gu)].map((m) => m[1]);
+  // un solo indizio nel titolo ("Il Sole", "Night Drive"): parole solo inglesi e parole di altre lingue || a single hint in the title: English-only words and words of other languages
+  function langHint(text) {
+    const non = {};
+    let en = 0;
+    langWords(text).concat(elided(text)).forEach((w) => {
+      const L = Object.keys(LANG_SETS).filter((k) => LANG_SETS[k].has(w));
+      if (L.length === 1 && L[0] === 'en') en++;
+      else if (L.length && !L.includes('en')) L.forEach((k) => { non[k] = (non[k] || 0) + 1 / L.length; });
+    });
+    return { en, non };
+  }
+  // parole che da sole bastano, anche su un disco in un'altra lingua || words that are enough by themselves
+  const SURE_WORDS = { it: 'il gli della dello delle degli nella nello nelle negli sulla sulle perché senza è così più', es: 'y muy aquí corazón canción siempre mañana estoy', fr: 'avec dans une où cœur toujours jamais', pt: 'não uma você saudade coração às', nl: 'het een niet' };
+  const SURE_SETS = Object.fromEntries(Object.entries(SURE_WORDS).map(([k, v]) => [k, new Set(v.split(' '))]));
+  function sureLang(text, H) {
+    if (H.en) return '';
+    const w = langWords(text);
+    if (w.length < 2) return '';
+    const hit = Object.keys(SURE_SETS).filter((k) => w.some((x) => SURE_SETS[k].has(x)));
+    return hit.length === 1 ? hit[0] : '';
+  }
   // lettere tedesche: ß, ä, oppure ö/ü con gruppi tedeschi (sch, ei, ie…), e niente lettere di altre lingue (il turco ha ö/ü)
   const germanLetters = (t) => (/[ßä]/i.test(t || '') || (/[öü]/i.test(t || '') && /sch|ch|ei|ie|tz|pf|ck/i.test(t || ''))) && !/[ğışåøæőűéèêàâçñõã]/i.test(t || '');
   function detectLangStrong(text) {
@@ -1703,7 +1857,7 @@
     if (scr) return scr;
     if (/[ğış]|İ/u.test(text || '')) return 'tr';
     if (germanLetters(text)) return 'de';
-    const words = langWords(text);
+    const words = langWords(text).concat(elided(text));
     const known = words.filter((w) => Object.keys(LANG_SETS).some((k) => LANG_SETS[k].has(w))).length;
     return known >= 2 ? detectLang(text, true) : 'unknown';
   }
@@ -1718,7 +1872,7 @@
     let hits = 0; // parole riconosciute in almeno una lista
     Object.keys(LANG_SETS).forEach((k) => { score[k] = 0; });
     // via le contrazioni inglesi ("o'", "'n'"), le sigle e le lettere singole
-    langWords(text).forEach((w) => {
+    langWords(text).concat(elided(text)).forEach((w) => {
       const langs = Object.keys(LANG_SETS).filter((k) => LANG_SETS[k].has(w));
       if (langs.length) hits++;
       langs.forEach((k) => { score[k] += 1 / langs.length; });
@@ -1745,6 +1899,33 @@
   //  - numeri: "01" -> "1"
   let sidesGuessed = false, lettersRenumbered = false;
   const MEDIA_LABEL = { cd: 'CD', dvd: 'DVD', bluray: 'Blu-ray', bd: 'Blu-ray', sacd: 'SACD', vhs: 'VHS' };
+  // supporti con i lati: "LP1-A1, LP1-B1, LP2-A1" -> A1, B1, C1 (doppio vinile: lati A-B-C-D); con un CD o un 7" insieme ogni supporto ha la sua riga e la sua numerazione (wiki "Standards for track listings")
+  // media with sides: "LP1-A1, LP1-B1, LP2-A1" -> A1, B1, C1 (double vinyl: sides A-B-C-D); with a CD or a 7" in the set each medium has its own line and numbering
+  function sidedMedia(tracks) {
+    const SIDE = /^([A-Z]{1,2})(\d*[a-z]?)$/;
+    const kinds = [...new Set(tracks.map((t) => t.sided).filter(Boolean))];
+    kinds.forEach((k) => {
+      const list = tracks.filter((t) => t.sided === k), nos = [...new Set(list.map((t) => t.sidedNo))];
+      if (nos.length < 2) return;
+      const lettersOf = (n) => [...new Set(list.filter((t) => t.sidedNo === n).map((t) => (t.pos.match(SIDE) || [])[1]))];
+      const all = nos.flatMap(lettersOf);
+      if (new Set(all).size === all.length) return; // i lati continuano già (A, B, C, D) || the sides already go on
+      const map = new Map();
+      list.forEach((t) => { const m = t.pos.match(SIDE), key = m && t.sidedNo + m[1]; if (key && !map.has(key)) map.set(key, sideLetter(map.size)); });
+      list.forEach((t) => { const m = t.pos.match(SIDE); if (m) t.pos = map.get(t.sidedNo + m[1]) + m[2]; });
+    });
+    // vinile o cassetta senza prefisso insieme a un CD/DVD ("A1, B1, CD-1") || vinyl or tape without a prefix next to a CD/DVD
+    const optical = tracks.some((t) => t.media || t.mediaHint);
+    const plain = tracks.filter((t) => !t.sided && !t.media && !t.mediaHint && !t.disc && SIDE.test(t.pos || ''));
+    if ((optical || kinds.length) && plain.length && (D.formatsAll || []).length >= 2) {
+      const f = (D.formatsAll || []).find((x) => SIDED_FMT.test(x.name || ''));
+      const size = f && (f.descriptions || []).find((x) => /^(?:LP|(?:7|10|12)")$/.test(x));
+      const label = f ? (/^(vinyl|lathe|flexi|shellac|acetate)/i.test(f.name) ? size || 'Vinyl' : f.name) : '';
+      if (label && !kinds.includes(label)) plain.forEach((t) => { t.sided = label; });
+    }
+    const n = new Set(tracks.map((t) => t.sided).filter(Boolean)).size;
+    if (n >= 2 || (n && optical)) tracks.forEach((t) => { if (t.sided) t.media = t.sided; });
+  }
   function normPositions(rows) {
     const tracks = rows.filter((t) => !t.header);
     const discRe = /^(?:disc|disk)?\s*(\d+)\s*[-–.]\s*0*(\d+)([a-z]?)$/i;
@@ -1764,8 +1945,12 @@
       let p = (t.pos || '').trim().replace(/\.$/, '');
       const m = p.match(/^(cd|dvd|blu-?ray|bd|sacd|vhs)\s*[.:\-]?\s*(\d.*)$/i);
       if (m) { t.media = MEDIA_LABEL[m[1].toLowerCase().replace('-', '')]; p = m[2]; }
+      // "LP-A1", "LP2-B1", '7"-A', "MC A1": prefisso di un supporto con i lati || prefix of a medium with sides
+      const am = !m && p.match(/^(?:\d\s*x\s*)?(LP|MLP|EP|(?:7|10|12)(?:"|''|”|\s?inch)|Vinyl|VINYL|MC|K7|Cassette|Cass|Tape)\s*(\d{0,2})\s*[-.:\s]\s*([A-Z]{1,2}\s*\d*[a-z]?)$/);
+      if (am) { t.sided = /^(MC|K7|Cass|Tape)/.test(am[1]) ? 'Cassette' : /^\d/.test(am[1]) ? am[1].match(/^\d+/)[0] + '"' : /^V/i.test(am[1]) ? 'Vinyl' : am[1]; t.sidedNo = am[2] || '1'; p = am[3].replace(/\s+/g, ''); }
       t.pos = p;
     });
+    sidedMedia(tracks);
     // 1b) lettere finali come tracce normali ("A1a, A1b, A2" -> "A1, A2, A3"; "1a, 1b, 2" -> "1, 2, 3"); non con intestazioni (indici) né solchi paralleli
     if (!rows.some((r) => r.header) && tracks.some((t) => /^([A-Z]?)\d+[a-z]$/.test(t.pos)) && tracks.every((t) => /^([A-Z]?)\d*[a-z]?$/.test(t.pos))) {
       const cnt = {};
@@ -1806,11 +1991,15 @@
     });
 
     // 3) lati del vinile/cassetta
+    const sideAll = new Set(); // tracce coi lati già sistemati || tracks whose sides are done
+    // ogni supporto ha i suoi lati (LP + 7") || each medium has its own sides (LP + 7")
+    [''].concat([...new Set(tracks.map((t) => (t.sided && t.media === t.sided ? t.media : '')).filter(Boolean))]).forEach((group) => {
+    const ofGroup = tracks.filter((t) => (group ? t.media === group && t.sided : !t.media));
     const side = new Map(); // traccia -> { s: lato, n: numero, r: resto }
     // solchi paralleli (AA1, AB1…): posizioni lasciate come sono
-    const parallel = tracks.some((t) => /^([A-Z])(?!\1)[A-Z]\d/.test((t.pos || '').trim()));
-    tracks.forEach((t) => {
-      if (t.disc || t.media || parallel) return;
+    const parallel = ofGroup.some((t) => /^([A-Z])(?!\1)[A-Z]\d/.test((t.pos || '').trim()));
+    ofGroup.forEach((t) => {
+      if (t.disc || parallel) return;
       const m = t.pos.match(sideRe);
       if (!m) return;
       side.set(t, { s: (m[1] + m[2]).toUpperCase(), n: m[3], r: m[4] });
@@ -1835,9 +2024,11 @@
       const L = letter[v.s];
       t.pos = perSide[v.s] === 1 && !v.r ? L : L + (v.n ? String(+v.n) : '') + v.r;
     });
+    side.forEach((v, t) => sideAll.add(t));
+    });
 
     // 4) zeri iniziali
-    tracks.forEach((t) => { if (!side.has(t) && /^0+\d/.test(t.pos)) t.pos = t.pos.replace(/^0+(?=\d)/, ''); });
+    tracks.forEach((t) => { if (!sideAll.has(t) && /^0+\d/.test(t.pos)) t.pos = t.pos.replace(/^0+(?=\d)/, ''); });
 
     // 5) numerazione finale e righe dei supporti
     let media = [...new Set(tracks.map((t) => t.media).filter(Boolean))];
@@ -1855,19 +2046,23 @@
       tracks.forEach((t) => { (discsOf[t.media] = discsOf[t.media] || new Set()).add(t.disc || 1); });
       const units = [];
       tracks.forEach((t) => { t.unit = t.media + '#' + (t.disc || 1); if (!units.includes(t.unit)) units.push(t.unit); });
+      // con un vinile o una cassetta ogni supporto tiene la sua numerazione (A1, B1 / 1, 2); solo CD e DVD: 1.1, 2.1 || with a vinyl or a tape each medium keeps its own numbering
+      const own = tracks.some((t) => t.sided);
+      const discTitle = (x) => { const y = String(x || '').replace(/^(?:cd|dvd|blu-?ray|bd|sacd|disc|disk|vhs)\b\s*[-.:#]?\s*\d*\s*[-.:–]?\s*/i, '').replace(/^["“(\[](.*)["”)\]]$/, '$1').trim(); return /^(?:pal|ntsc|region\b.*|bonus(?: cd| dvd| disc)?|audio|video|mono|stereo)?$/i.test(y) ? '' : y; };
       const out = [];
-      let curUnit = null, trailingHeads = 0;
+      let curMedia = null, trailingHeads = 0;
       rows.forEach((r) => {
         if (r.header) {
-          if (r.mediaHeading) return; // 'DVD "Concerto…"': sostituita dalla riga "DVD"
+          // 'CD 1: Rosso', 'DVD "Concerto"': resta il titolo del disco, il supporto ha la sua riga || the disc title stays, the medium has its own line
+          if (r.mediaHeading) { r.title = discTitle(r.title); if (!r.title) return; }
           out.push(r); trailingHeads++; return;
         }
-        if (r.unit !== curUnit) {
-          curUnit = r.unit;
-          const label = r.media + (discsOf[r.media].size > 1 ? ' ' + (r.disc || 1) : '');
-          out.splice(out.length - trailingHeads, 0, { pos: '', title: label, dur: '', header: true, mediaRow: true });
+        if (r.media !== curMedia) {
+          curMedia = r.media;
+          out.splice(out.length - trailingHeads, 0, { pos: '', title: r.media, dur: '', header: true, mediaRow: true });
         }
-        r.pos = (units.indexOf(r.unit) + 1) + '.' + r.pos;
+        if (!own) r.pos = (units.indexOf(r.unit) + 1) + '.' + r.pos;
+        else if (!r.sided && discsOf[r.media].size > 1) r.pos = (r.disc || 1) + '.' + r.pos;
         out.push(r); trailingHeads = 0;
       });
       return out;
@@ -2032,7 +2227,8 @@
   function capsState(which) {
     const L = releaseLangInfo();
     const sel = which === 'tracks' ? capsTracks : capsTitle;
-    const base = { lang: L.lang, sure: L.sure, sel };
+    const titles = [D.title].concat((D.tracks || []).filter((t) => t.title).map((t) => t.title));
+    const base = { lang: L.lang, sure: L.sure, sel, proof: titles.map((t) => ({ t, l: detectLang(t, true), h: langHint(t) })) };
     if (sel === 'keep') return Object.assign(base, { english: false, auto: false, hold: 'keep' });
     if (sel === 'en') return Object.assign(base, { english: true, auto: false, hold: null });
     if (sel === 'other') return Object.assign(base, { english: false, auto: false, hold: null });
@@ -2054,9 +2250,18 @@
       return { m: 'sent', lang: ['en', 'unknown'].includes(lo) ? (['en', 'unknown'].includes(C.lang) ? '' : C.lang) : lo };
     }
     let lt = detectLang(str, true);
-    if (lt === 'unknown') lt = C.lang;
-    // indizi deboli nel titolo: vale la lingua del disco, ma solo se è sicura (altrimenti "Perturbation Theory" diventerebbe portoghese)
-    if (C.sure && detectLangStrong(str) === 'unknown') lt = C.lang;
+    if (lt === 'unknown' || (C.sure && detectLangStrong(str) === 'unknown')) {
+      // un solo indizio: vale se è netto, se è inglese, o se altri titoli del disco sono in quella lingua; se no decide la lingua del disco
+      // a single hint: it counts when clear-cut, when English, or when other titles of the record are in that language; otherwise the language of the record decides
+      const H = langHint(str), sure = sureLang(str, H), non = Object.keys(H.non);
+      const proof = (k) => (C.proof || []).reduce((a, x) => a + (x.t === str || x.h.en ? 0 : x.l === k ? 1 : (x.h.non[k] || 0) >= 0.5 ? 0.5 : 0), 0);
+      const best = H.en || (C.sure && C.lang === 'en') ? null : non.map((k) => [k, proof(k), H.non[k]]).filter((x) => x[1] >= 1).sort((a, b) => b[1] - a[1] || b[2] - a[2])[0];
+      if (sure) lt = sure;
+      else if (H.en && !non.length && vowelGuess(str, 0.6, 0.2) !== 'xx') lt = 'en';
+      else if (best) lt = best[0];
+      // il disco intero vale solo se è sicuro, altrimenti "Perturbation Theory" diventerebbe portoghese || the whole record counts only when sure
+      else if (C.sure || lt === 'unknown') lt = C.lang;
+    }
     // titolo "non inglese" senza lingua precisa: vale la lingua del disco (francese, olandese…)
     if (lt === 'xx' && C.lang && !['en', 'unknown', 'xx'].includes(C.lang)) lt = C.lang;
     if (TITLE_LANGS[lt]) return { m: 'title', lang: lt };
@@ -2327,7 +2532,9 @@
     else if (fileUnder.length >= 2) mode = joinKind === 'split' ? 'split' : 'collab';
     // tracce con artisti propri diversi da quelli della release: "Artista - Titolo" anche fuori dai V/A
     const others = distinct.filter((n) => !fileUnder.some((f) => norm(f) === norm(n)));
-    return { mode, fileUnder: mode === 'split' && D.various ? distinct : fileUnder, featured, guests, distinct, joinKind, byCompiler, compilers: byCompiler ? fileUnder : [], trackArtists: others.length >= 2 };
+    // un solo altro artista: conta se firma solo una parte delle tracce; se le firma tutte è un altro nome dello stesso artista || a single other artist counts when they sign only some of the tracks; on every track it is another name of the same artist
+    const alone = others.length === 1 && (D.tracks || []).filter((t) => !t.header).some((t) => !mainArtists(t).some((n) => norm(n) === norm(others[0])));
+    return { mode, fileUnder: mode === 'split' && D.various ? distinct : fileUnder, featured, guests, distinct, joinKind, byCompiler, compilers: byCompiler ? fileUnder : [], trackArtists: others.length >= 2 || (alone && mode !== 'classical'), manyArtists: others.length >= 2 };
   }
 
   // Titolo e tracce pronti per Rym. Le righe senza numero (suite, opere, sezioni, "CD"/"DVD")
@@ -2347,8 +2554,13 @@
     const RM = releaseMode();
     if (RM.mode === 'va' || RM.mode === 'split' || RM.trackArtists) {
       let withArtist = 0;
+      const isOwnTrack = (t) => { const m = mainArtists(t).map(norm); return !splitLead(t.artist).kind && m.length === RM.fileUnder.length && RM.fileUnder.every((n) => m.includes(norm(n))); };
+      const songs = res.tracks.filter((t) => !t.header);
+      const ownBare = RM.mode !== 'va' && RM.mode !== 'split' && RM.fileUnder.length > 0 && songs.filter((t) => !t.artist || isOwnTrack(t)).length * 2 >= songs.length;
       res.tracks.forEach((t) => {
         if (t.header || !t.artist || isVarious(t.artist)) return;
+        // disco di un artista con qualche ospite: le tracce sue restano senza nome || one artist's record with a few guests: their own tracks stay without the name
+        if (ownBare && isOwnTrack(t)) return;
         if (t.title.toLowerCase().startsWith(t.artist.toLowerCase() + ' - ')) return;
         t.plain = t.title; // titolo senza artista: serve per il titolo proposto dei singoli
         t.title = joinNames(t.artist) + ' - ' + t.title; withArtist++;
@@ -2450,7 +2662,9 @@
     tracks.forEach((t) => { t.title = nt(t.title); });
     {
       let promo = 0;
-      const sp = (x) => { const y = stripPromo(x); if (y !== x) promo++; return y; };
+      // etichetta dei servizi di streaming, non parte del titolo || tag of the streaming services, not part of the title
+      const tag = (x) => (/^(?:Apple Music|Deezer|Beatport|Bandcamp)$/.test(SRC) ? String(x || '').replace(/\s*[(\[]\s*(?:explicit|clean)(?:\s+version)?\s*[)\]]\s*$/i, '') || x : x);
+      const sp = (x) => { const y = stripPromo(tag(x)); if (y !== x) promo++; return y; };
       res.title = sp(res.title);
       tracks.forEach((t) => { if (!t.header) t.title = sp(t.title); });
       if (promo) res.log.push(say('Tolto il testo promozionale ("Free Download"): ', 'Promotional text removed ("Free Download"): ') + promo + say(' titoli', ' titles'));
@@ -2601,9 +2815,10 @@
     }
     // "feat."/"with" nei titoli: per Rym vanno nei crediti, non nel titolo (il nome del remix invece resta)
     const FEAT_BR = /\s*[(\[]\s*(?:feat\.?|ft\.?|featuring)\s+([^)\]]+?)\s*[)\]]/gi;
-    const WITH_BR = /\s*[(\[]\s*with\s+([^)\]]+?)\s*[)\]]/gi;
+    const WITH_BR = /\s*[(\[]\s*(?:with\s+|w\/\s*)([^)\]]+?)\s*[)\]]/gi;
+    const WITH_END = /\s+[wW]\/\s*(\p{Lu}[^()\[\]]*?)(?=\s*[(\[]|\s*$)/u; // "Song w/ Zoe"
     // "Song feat. X (Y Remix)", "Song feat. X - Extended Mix": resta la versione || the version stays
-    const FEAT_END = /\s+(?:[Ff][Ee][Aa][Tt]\.|[Ff][Tt]\.|[Ff]eaturing|FEATURING|[Ff]eat(?=\s+\p{Lu})|(?<!\d\s*)[Ff]t(?=\s+\p{Lu}(?!orth\b)))\s+([^()\[\]]+?)(?=\s*[(\[]|\s+[-–]\s+|\s*$)/u;
+    const FEAT_END = /\s+(?:[Ff][Ee][Aa][Tt]\.|[Ff][Tt]\.|[Ff]eaturing|FEATURING|(?:[Ff]eat|FEAT)(?=\s+(?![Oo][Ff]\b)\p{L})|(?<!\d\s*)[Ff]t(?=\s+\p{Lu}(?!orth\b)))\s+([^()\[\]]+?)(?=\s*[(\[]|\s+[-–]\s+|\s*$)/u;
     // "(Y Remix feat. X)"
     const FEAT_IN = /([(\[][^()\[\]]*?)\s+(?:feat\.?|ft\.?|featuring)\s+([^()\[\]]+?)\s*([)\]])/gi;
     // "(prod. by X)", "[Produced by X]"
@@ -2623,9 +2838,11 @@
       let x = title.replace(FEAT_BR, (all, who) => { if (VERSION_END.test(who.trim())) return all; res.featured.push({ who: who.trim(), pos }); return ''; });
       x = x.replace(FEAT_IN, (all, a, who, b) => { if (VERSION_END.test(who.trim())) return all; res.featured.push({ who: who.trim(), pos }); return a + b; });
       x = x.replace(PROD_BR, (all, who) => { res.producers.push({ who: who.trim(), pos }); return ''; });
-      x = x.replace(WITH_BR, (all, who) => { if (!isGuestName(who.trim(), /[(\[]\s*with/.test(all))) return all; res.guests.push({ who: who.trim(), pos }); return ''; });
+      x = x.replace(WITH_BR, (all, who) => { if (!isGuestName(who.trim(), /[(\[]\s*w(?:ith|\/)/.test(all))) return all; res.guests.push({ who: who.trim(), pos }); return ''; });
       const m = x.match(FEAT_END);
       if (m) { res.featured.push({ who: m[1].trim(), pos }); x = x.slice(0, m.index) + x.slice(m.index + m[0].length); }
+      const g = x.match(WITH_END);
+      if (g && g.index > 0) { res.guests.push({ who: g[1].trim(), pos }); x = x.slice(0, g.index) + x.slice(g.index + g[0].length); }
       x = x.replace(/\s{2,}/g, ' ').trim();
       return /[\p{L}\p{N}?!]/u.test(x) ? x : title; // mai un titolo vuoto || never an empty title
     };
@@ -2692,6 +2909,7 @@
       if (scriptOf(str)) out = out.replace(/\(([^()]*)\)/g, (all, inner) => (!hasNonLatin(inner) && /\p{L}/u.test(inner) ? '(' + capEN(inner, protect).text + ')' : all));
       return featLow(out);
     };
+    keepInner = sourceSentence();
     res.title = fix(res.title, Ct);
     rows.forEach((t) => { t.title = fix(t.title, Cr, !t.header); });
     if (count.en) res.log.push(say('Capitalizzazione inglese Rym: ', 'Rym English capitalization: ') + count.en + say(' titoli', ' titles'));
@@ -3254,6 +3472,67 @@
   const links = new Map(); // nome -> { code, rymName } || name -> { code, rymName }
   const codeId = (code) => (String(code).match(/\d+/) || [''])[0];
   const creditEl = (k, n) => document.getElementById('credits_' + k + '_' + n);
+  // memoria degli artisti collegati: codice sulla fonte ("d123" su Discogs) -> [codice Rym, nome Rym]. Resta in Tampermonkey; senza un codice affidabile (Bandcamp, Apple Music, Deezer) non si ricorda nulla, per non confondere gli omonimi
+  // memory of the linked artists: source id ("d123" on Discogs) -> [Rym id, Rym name]. It stays in Tampermonkey; without a reliable id (Bandcamp, Apple Music, Deezer) nothing is remembered, so namesakes are not mixed up
+  const MEM = 'postino_artists';
+  const readMem = () => { try { const o = JSON.parse(GM_getValue(MEM) || '{}'); return o && typeof o === 'object' && !Array.isArray(o) ? o : {}; } catch (e) { return {}; } };
+  const saveMem = (m) => { try { GM_setValue(MEM, JSON.stringify(m)); } catch (e) { /* - */ } };
+  // codice sulla fonte di un nome; due artisti con lo stesso nome nel disco: nessuno || source id of a name; two artists with the same name on the record: none
+  let idIndex = null, idOwner = null;
+  function sourceId(name) {
+    if (idOwner !== D) {
+      idIndex = new Map(); idOwner = D;
+      ((D && D.artistIds) || []).forEach(([n, id]) => { const k = looseKey(n) || nameKey(n); if (!idIndex.has(k)) idIndex.set(k, new Set()); idIndex.get(k).add(id); });
+    }
+    const ids = idIndex.get(looseKey(name) || nameKey(name));
+    return ids && ids.size === 1 ? [...ids][0] : '';
+  }
+  function remember(name, code, rymName) {
+    const id = sourceId(name), c = codeId(code);
+    if (!id || !c) return;
+    const mem = readMem(), r = String(rymName || ''), old = mem[id];
+    if (old && old[0] === c && (old[1] === r || !r)) return;
+    delete mem[id]; // il più recente va in fondo || the newest goes last
+    mem[id] = [c, r];
+    const keys = Object.keys(mem);
+    keys.slice(0, Math.max(0, keys.length - 5000)).forEach((k) => { delete mem[k]; });
+    saveMem(mem);
+  }
+  function forget(name) { const id = sourceId(name), mem = readMem(); if (id && mem[id]) { delete mem[id]; saveMem(mem); } }
+  // artisti scelti in "File under" || artists picked in "File under"
+  function rememberFiled() {
+    filedArtists().forEach((f) => ((D && D.artistIds) || []).filter(([n]) => [f.name, f.alt].some((y) => y && sameName(y, n))).forEach(([n]) => remember(n, f.code, f.name)));
+  }
+  // artisti collegati in passato: tracklist subito, crediti quando si aggiungono; restituisce i nomi || artists linked in the past
+  function linkRemembered() {
+    const mem = readMem(), names = new Map();
+    if (!Object.keys(mem).length) return [];
+    const inTracks = new Set((D.tracks || []).flatMap((t) => (t.artist ? splitArtists(t.artist).filter((x, i) => i % 2 === 0).concat(t.artist) : [])).map((x) => looseKey(x)));
+    ((D && D.artistIds) || []).forEach(([n]) => {
+      const x = mem[sourceId(n)], k = nameKey(n);
+      if (!Array.isArray(x) || !/^\d+$/.test(x[0]) || names.has(k)) return;
+      names.set(k, n);
+      const code = '[Artist' + x[0] + ']';
+      links.set(k, { name: n, code, rymName: x[1] });
+      linking = true;
+      try { if (inTracks.has(looseKey(n))) replaceTrackArtist(n, code, x[1], true); } finally { linking = false; }
+    });
+    return [...names.values()];
+  }
+  // codice corretto a mano ("[Artist1]" -> "[Artist2]", o di nuovo il nome): vale dappertutto e aggiorna la memoria || code fixed by hand: applied everywhere, the memory too
+  function changeCode(from, to) {
+    const hit = [...links.values()].filter((x) => codeId(x.code) === from);
+    if (!hit.length) return;
+    hit.forEach((x) => { links.delete(nameKey(x.name)); if (!to) forget(x.name); });
+    if (!to) return;
+    const re = new RegExp('\\[Artist' + from + '(?=[,\\]])', 'g'), put = (el) => { const v = el.value.replace(re, '[Artist' + to); if (v !== el.value) setVal(el, v); };
+    linking = true;
+    try {
+      document.querySelectorAll('input[id^="track_track_title"], #creditsx input[id^="credits_artist_"]').forEach(put);
+      if ($('#track_advanced')) put($('#track_advanced'));
+    } finally { linking = false; }
+    hit.forEach((x) => { links.set(nameKey(x.name), { name: x.name, code: '[Artist' + to + ']', rymName: '' }); remember(x.name, '[Artist' + to + ']', ''); });
+  }
   // riga nuova con l'artista collegato, creata dalle funzioni di Rym, al posto di quella in testo semplice || new line with the linked artist, made by Rym's own functions, in place of the plain-text one
   function relinkLine(n, code, rymName) {
     const old = creditEl('artist', n);
@@ -3283,6 +3562,7 @@
   function linkEverywhere(name, code, rymName) {
     if (!name || !/^\[Artist\d+\]$/.test(code)) return;
     links.set(nameKey(name), { name, code, rymName });
+    remember(name, code, rymName);
     let t = 0, c = 0;
     linking = true;
     try { t = replaceTrackArtist(name, code, rymName); c = linkCredits(name, code, rymName); } finally { linking = false; }
@@ -3373,6 +3653,8 @@
   // nome sostituito a mano da "[ArtistNNN]" o "[ArtistNNN,Nome]" || name replaced by hand with "[ArtistNNN]" or "[ArtistNNN,Name]"
   function typedCode(old, now) {
     const m = String(now || '').trim().match(/^\[Artist(\d+)(,[^\]]*)?\]$/);
+    const o = String(old || '').trim().match(/^\[Artist(\d+)(,[^\]]*)?\]$/);
+    if (o) { if (!m || m[1] !== o[1]) changeCode(o[1], m ? m[1] : ''); return; }
     if (!m || !old || isCodeTok(old) || !/[\p{L}\p{N}]/u.test(old)) return;
     linkEverywhere(old.trim(), '[Artist' + m[1] + ']', m[2] ? '\u0000' : '');
   }
@@ -3527,7 +3809,7 @@
   const codeFor = (code, printed, rymName) => (rymName && printed && printed.trim() !== rymName.trim() && nameKey(printed) !== nameKey(rymName) ? code.replace(/\]$/, ',' + printed.trim() + ']') : code);
   const isHeadRow = (el) => /^\s*\[b\]/i.test(el.value || '') || !((document.getElementById(el.id.replace('title', 'number')) || {}).value || '').trim();
   const sameName = (a, b) => { const x = nameKey(a), y = nameKey(b); if (!x || !y) return false; const p = looseKey(a); return x === y || (!!p && p === looseKey(b)); };
-  function replaceTrackArtist(name, code, rymName) {
+  function replaceTrackArtist(name, code, rymName, quiet) {
     let n = 0;
     const swap = (title) => {
       const m = String(title || '').match(/^(.+?)\s+-\s+(.+)$/);
@@ -3545,7 +3827,7 @@
       const v = adv.value.split('\n').map((l) => { const p = l.split('|'); if (p.length > 1 && p[0].trim() && !/^\s*\[b\]/i.test(p[1])) p[1] = swap(p[1]); return p.join('|'); }).join('\n');
       if (v !== adv.value) setVal(adv, v);
     }
-    decorateTracks();
+    if (!quiet) decorateTracks();
     return n;
   }
   function decorateTracks() {
@@ -3631,6 +3913,7 @@
           if (hit && cb) { pendingUncredited.delete(hit); if (cb.checked) cb.click(); }
         });
       }
+      rememberFiled();
       const inCredits = linkFiledCredits();
       if (linkTrackArtists() || inCredits) { decorateTracks(); toast(say('Artisti collegati nella tracklist e nei crediti', 'Artists linked in the tracklist and in the credits')); }
     });
@@ -3826,11 +4109,16 @@
         todo.push(say('Controlla anno e formato (', 'Check year and format (') + year + ', ' + D.formatName + ')');
       }
     }
-    if (setSelect('year', year)) { const dd = [year, D.month, D.day].filter(Boolean).join('-'); log.push(say('Data: ', 'Date: ') + dd); sum.push(dd); }
-    else { if (!(digital && D.year) && !(SRC === 'Bandcamp' && D.pubDate && (D.oldDate || D.lateUpload))) todo.push(say('Data mancante', 'Date missing')); }
-    // mese e giorno sempre come la fonte: se mancano, il campo torna vuoto (niente valori vecchi della pagina)
     const blankSel = (id) => { const el = document.getElementById(id); if (el && el.selectedIndex !== 0) { el.selectedIndex = 0; el.dispatchEvent(new Event('change', { bubbles: true })); } };
-    if (year) { if (!setSelect('month', D.month)) blankSel('month'); if (!setSelect('day', D.day)) blankSel('day'); }
+    // giorno che non esiste nel mese (30 febbraio): resta il mese || day that does not exist in the month (30 February): the month stays
+    if (+D.day && +D.month && +D.day > new Date(+D.year || 2000, +D.month, 0).getDate()) { todo.push(say('Il giorno sulla fonte non esiste (', 'The day on the source does not exist (') + [D.year, D.month, D.day].join('-') + say('): controlla la data', '): check the date')); D.day = ''; }
+    const yearOk = setSelect('year', year);
+    if (yearOk) { const dd = [year, D.month, D.day].filter(Boolean).join('-'); log.push(say('Data: ', 'Date: ') + dd); sum.push(dd); }
+    else {
+      if (D.year) ['year', 'month', 'day'].forEach(blankSel); // la fonte ha un anno che Rym non accetta: niente resti della data di prima || year not accepted by Rym: no leftovers
+      if (!(digital && D.year) && !(SRC === 'Bandcamp' && D.pubDate && (D.oldDate || D.lateUpload))) todo.push(say('Data mancante', 'Date missing')); }
+    // mese e giorno sempre come la fonte: se mancano, il campo torna vuoto (niente valori vecchi della pagina)
+    if (yearOk) { if (!setSelect('month', D.month)) blankSel('month'); if (!setSelect('day', D.day)) blankSel('day'); }
     // digitale: Rym non vuole il paese, si svuota anche se la pagina ne aveva uno
     if (digital && $('#countries') && $('#countries').value) clearVal($('#countries'));
     // Discogs a volte usa l'anno del © come data: Rym non lo accetta (wiki "Add release information" §6)
@@ -4055,6 +4343,7 @@
     if (flagWarn) todo.push('Maiuscole da verificare: ' + flagWarn.replace(/^Maiuscole: controlla (.*?): minuscolo.*$/, '$1'));
 
     // 3.7 Tracklist (via modalità Advanced, poi ritorno a Simple come richiede Rym)
+    let known = [];
     if (T.tracks.length) {
       try {
         W.goAdvanced();
@@ -4062,7 +4351,9 @@
         W.goSimple();
         touched.tracks = true;
         lastT = T;
+        rememberFiled();
         linkTrackArtists();
+        known = linkRemembered();
         decorateTracks();
         watchTracks();
         watchCreditLinks();
@@ -4096,12 +4387,17 @@
     }
     // crediti: righe pronte (testo semplice) da collegare con la ricerca, featured/guest/remixer compresi
     const lines = creditLines(T);
+    // solo i nomi che compaiono davvero in tracklist o nei crediti || only the names really used in the tracklist or credits
+    known = known.filter((n) => lines.some((l) => sameName(l.name, n)) || T.tracks.some((t) => !t.header && t.artist && splitArtists(t.artist).some((x, i) => i % 2 === 0 && sameName(x, n)) && String(t.title).includes(' - ')));
+    if (known.length) warn.push(say('Artisti già collegati in passato: ', 'Artists you linked before: ') + known.join(', ') + say(' (se uno è sbagliato, scrivi il codice giusto al suo posto)', ' (if one is wrong, type the right code in its place)'));
     if (lines.length) {
       act(say('Aggiungi ', 'Add ') + lines.length + (lines.length === 1 ? say(' riga di crediti', ' credit line') : say(' righe di crediti', ' credit lines')) + say(' (poi collega con 🔍)', ' (then link with 🔍)'), () => addCreditLines(lines), '#27ae60');
       if (unknownRoles.size) warn.push(say('Ruoli che Rym non ha, non scritti nei crediti: ', 'Roles Rym does not have, left out of the credits: ') + [...unknownRoles].join(', '));
       if (!primary) warn.push(say('Issue secondaria: aggiungi solo i crediti che non sono già sulla primary (es. bonus track, featured, remixer).', 'Secondary issue: add only the credits not already on the primary (e.g. bonus tracks, featured, remixers).'));
     }
+    if (/^8-track/i.test(D.formatName || '')) todo.push(say('8-Track: Rym vuole i programmi P1, P2, P3, P4 nel campo del numero, con le tracce sotto: sistemali a mano', '8-Track: Rym wants the programs P1, P2, P3, P4 in the number field, with the tracks below: set them by hand'));
     if (desc.includes('Promo')) { todo.push('Promo: va come issue secondaria (1.1)'); }
+    if (desc.includes('Promo')) { todo.push('Promo: add it as a secondary issue (1.1)'); }
     if ((D.labels || []).length > 1) { todo.push('Più etichette su Discogs: scegline una'); }
 
     filledRaw = rawSeen;
@@ -4143,7 +4439,7 @@
         onNewData(GM_getValue(KEY));
         if (!panel.isConnected) document.body.appendChild(panel);
         fill();
-      }, (why) => { b2.textContent = label; toast(say('Importazione non riuscita: ', 'Import failed: ') + why, false); });
+      }, (why) => { b2.textContent = label; const c = +(String(why).match(/^(?:HTTP )?(\d{3})$/) || [])[1]; toast(say('Importazione non riuscita: ', 'Import failed: ') + (c === 404 ? say('release non trovata, controlla il link', 'release not found, check the link') : c === 429 ? say('troppe richieste, riprova tra un minuto', 'too many requests, try again in a minute') : why), false); });
     };
     const b2 = btn(label, go, '#27ae60');
     css(b2, { margin: '0' });
@@ -4221,6 +4517,8 @@
   function onNewData(raw) {
     if (loadData(raw)) renderPanel();
   }
+  // voce nel menu di Tampermonkey, per non aggiungere pulsanti al pannello || entry in the Tampermonkey menu, so the panel gets no extra button
+  if (typeof GM_registerMenuCommand === 'function') GM_registerMenuCommand(say('Dimentica gli artisti ricordati', 'Forget the remembered artists'), () => { GM_deleteValue(MEM); links.clear(); toast(say('Artisti ricordati cancellati', 'Remembered artists cleared')); });
   if (typeof GM_addValueChangeListener === 'function') {
     try { GM_addValueChangeListener(KEY, (name, oldValue, newValue) => { if (newValue) onNewData(newValue); }); } catch (e) { /* ignora */ }
   }
