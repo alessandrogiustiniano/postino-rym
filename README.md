@@ -14,7 +14,12 @@ It never submits anything by itself: you check the form, press Preview and submi
 - **Untitled releases**: the catalog number is proposed as the title, or the artist name when there is no catalog number.
 - **Versions**: `(A ft. B Remix)` gives two remixers, not a guest, and the title stays whole. `(Name Edit)` and `(Name Rework)` go in the credits too.
 - **"Free Download"** and "Name Your Price" are removed from the titles, so the catalog number next to them is found.
-- **Fixes**: "Walking on Sunshine", "The End (Name Remix)"; country tags like `Austin (ro)` on Bandcamp.
+- **Remembered artists**: an artist you linked once is linked by itself on the next releases (Discogs, MusicBrainz and Beatport).
+- **Guests on one artist's record**: a track by someone else keeps their name, even when there is only one guest.
+- **Capitalization**: the language is detected title by title; names of places and people stay in capitals in six languages; German nouns; "I'm So Tired".
+- **Sets with different formats** (LP + CD, CD + DVD): each format has its own line and numbers, and the disc titles are kept.
+- **Bandcamp credits** are read with their tracks ("vocals on 3 by ...") and in more languages.
+- **Fixes**: "Walking on Sunshine", "The End (Name Remix)"; country tags like `Austin (ro)` on Bandcamp; impossible dates; `&amp;` in titles; a message when the source does not answer.
 
 ## What's new in 1.2.2
 
@@ -76,26 +81,30 @@ It never submits anything by itself: you check the form, press Preview and submi
   - Rym positions (`CD.1` → `1`, `1-1` → `1.1`, `AA` → `B`, `A01` → `A1`); parallel grooves are left as they are
   - lettered positions as normal tracks (`A1a, A1b, A2` → `A1, A2, A3`)
   - vinyl with numbers only (`1, 2, 3, 4`) → sides (`A1, A2, B1, B2`), with a note to check
-  - lines without a number for suites, works and sections, in bold; a `CD` / `DVD` line before each medium
+  - lines without a number for suites, works and sections, in bold
+  - sets with different formats: a line with the format (`LP`, `CD`, `DVD`, `7"`) before its tracks, and the title of each disc when it has one
+  - double vinyl: the sides go on (`LP2-A1` → `C1`)
   - untitled tracks as `[untitled]`; rows without audio removed
   - "(Original Mix)", "feat. ..." and the release title repeated in every track are removed
-  - `Artist - Title` when the tracks have their own artists, with several artists written `A & B` or `A, B & C`
+  - `Artist - Title` when the tracks have their own artists, with several artists written `A & B` or `A, B & C`. On a record by one artist, only the tracks by someone else get the name
   - splits: as soon as you pick an artist in "File under", its name in the tracklist becomes the Rym code; Various Artists: a 🔍 next to each artist searches it and links it in all its tracks and credit lines. Guests (`feat.`) and `Presents ...` stay as text. When the Rym name is different from the printed one, the code keeps the printed name (`[Artist1409211,The Willers Brothers]`)
 - **Text**: straight apostrophes and quotes, plain hyphens, round brackets, `Vol. 1`, `RMX` → `Remix`, no invisible or "decorative" characters.
 - **Capitalization**:
   - English rules for English titles (slang like `da` for "the" included), Roman numerals in capitals, `A WAV File`, phrasal verbs (`Keep On`, `Come In`)
   - first letter only for other languages, with the special rules for Turkish, Indonesian, Filipino, French, Dutch and Russian; version words in brackets stay in English capitals (`(Extended Mix)`)
+  - common names of places and people stay in capitals (`Voyage à Paris`, `Garota de Ipanema`)
   - German: nouns capitalized when they can be recognised (after articles, possessives, `-ung`, `-heit`...)
   - artist names follow the English rules (`House of Blue`), except deliberate stylings (all lowercase, all capitals, camelCase)
   - titles in two scripts: the translation goes in brackets (`Күһүннүү уураһыы (Autumn Kiss)`)
-  - the language of the record is used only when it is reliable
+  - the language is detected title by title, so `Night Drive` and `Il sole` can stay on the same record
 - **Sources**: the link of the release.
 
 ## What it suggests
 
 Uncertain choices are never applied by themselves: they appear as buttons, and you click only the ones you agree with. Short notes stay in **Details**, closed by default.
 
-- **Credit lines** with the official Rym roles and tracks, featured and guest included. Remixers and editors are taken from `(Name Remix)` and `(Name Edit)` titles when the source has no credits, guests from `A feat. B` track artists; Bandcamp credits written in the text (`mastered by ...`) are read too. Roles that Rym does not have are left out and listed in **Details**. Press 🔍 on a line to search the artist: the one you pick is linked in the tracklist and in the other lines too.
+- **Credit lines** with the official Rym roles and tracks, featured and guest included. Remixers and editors are taken from `(Name Remix)` and `(Name Edit)` titles when the source has no credits, guests from `A feat. B` track artists; Bandcamp credits written in the text are read too, with their tracks (`mastered by ...`, `vocals on 3 by ...`, `prodotto da ...`). Roles that Rym does not have are left out and listed in **Details**. Press 🔍 on a line to search the artist: the one you pick is linked in the tracklist and in the other lines too.
+- **Artists you linked before** are linked by themselves, with their Discogs, MusicBrainz or Beatport id, so artists with the same name are not mixed up. If one is wrong, type the right `[Artist123]` code in its place. To clear the list: Tampermonkey icon → *Forget the remembered artists*.
 - **Credited name** with "featuring" / "with" or a name variation; name prefixes by country (`van`, `von`, `de`...).
 - **Edition name**, only for secondary issues.
 - **Languages** of the lyrics, estimated from the titles.
@@ -145,6 +154,8 @@ Panel options (they only prepare the data: press **Fill form** to apply them):
 
 - **Rym has no API**: you still pick every artist, the label and the works from the search results.
 - **Proper names** in non-English titles are recognised only in part: check them by hand.
+- **Bandcamp, Apple Music and Deezer** have no reliable artist id, so the artists linked there are not remembered.
+- **8-Track** programs (P1-P4) must be set by hand.
 - **Estimates**: the release type, the languages, the vinyl sides and some attributes are estimated when the source gives no clear info (see **Details**).
 - **Discogs is a secondary source** for Rym: always check the data against your copy.
 - **Bandcamp**: only `*.bandcamp.com` pages are supported, not artists with their own domain.
@@ -153,7 +164,7 @@ Panel options (they only prepare the data: press **Fill form** to apply them):
 
 ## Privacy
 
-The script only reads the release from the source (the Discogs API or the release page). The optional Discogs token is saved only in Tampermonkey and sent only to Discogs. The data is saved in Tampermonkey on your computer, and only used to fill in the Rym form. Nothing is sent anywhere else.
+The script only reads the release from the source (the Discogs API or the release page). The optional Discogs token is saved only in Tampermonkey and sent only to Discogs. The data and the list of artists you linked are saved in Tampermonkey on your computer, and only used to fill in the Rym form. Nothing is sent anywhere else.
 
 ## Feedback
 
