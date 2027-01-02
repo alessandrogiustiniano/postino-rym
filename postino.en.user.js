@@ -1950,9 +1950,21 @@
     const romanVal = (r) => { const v = { i: 1, v: 5, x: 10, l: 50 }; let n = 0; const a = r.toLowerCase(); for (let k = 0; k < a.length; k++) { const c = v[a[k]], d = v[a[k + 1]] || 0; n += c < d ? -c : c; } return n; };
     const posList = tracks.map((t) => t.pos.trim().replace(/\.$/, '')).filter(Boolean);
     const allRoman = posList.length >= 2 && posList.every((p) => /^(x{0,3}(ix|iv|v?i{0,3})|X{0,3}(IX|IV|V?I{0,3}))$/.test(p) && p);
-    const sided = isVinyl() || /cassette/i.test(D.formatName);
+    const sided = isVinyl() || /cassette/i.test(D.formatName), anySided = SIDED_FMT.test(D.formatName) || D.formatsAll.some((f) => SIDED_FMT.test(f.name));
     if (allRoman && (!sided || posList.some((p) => /^[ivx]+$/.test(p) || p.length > 1 && !/^(.)\1*$/.test(p)))) {
       tracks.forEach((t) => { const p = t.pos.trim().replace(/\.$/, ''); if (p) t.pos = String(romanVal(p)); });
+    }
+
+    // 0b) sides written in lowercase ("a1", "b2", "lp1-a1") -> capitals; not a single letter ("a") when it may be the part of a work
+    if (anySided) {
+      const LOW_SIDE = /^((?:lp|mlp|ep|mc|k7)\s*\d{0,2}\s*[-.:\s]\s*)?([a-z])\2?(?=\s*\d)/i, numbered = new Set(tracks.map((t) => (t.pos.trim().match(LOW_SIDE) || [])[2]).filter(Boolean).map((x) => x.toUpperCase()));
+      const alone = !rows.some((r) => r.header);
+      tracks.forEach((t) => { const p = t.pos.trim(); t.pos = /^([a-z])\1?\.?$/.test(p) && alone && !numbered.has(p[0].toUpperCase()) ? p.toUpperCase() : p.replace(LOW_SIDE, (x) => x.toUpperCase()); });
+    } else if (tracks.length && tracks.every((t) => /^[a-z]\d*$/i.test(t.pos.trim())) && D.formatsAll.every((f) => /^(?:CDr?|SACD|HDCD|File)$/.test(f.name) || isContainer(f))) {
+      // CDs and digital have no sides: "A1, A2, B1" -> 1, 2, 3; two CDs called A and B -> 1.1, 2.1 (wiki "Standards for track listings" §1)
+      const letters = [...new Set(tracks.map((t) => t.pos.trim()[0].toUpperCase()))], discs = D.formatsAll.reduce((n, f) => n + (f.name === 'File' || isContainer(f) ? 0 : +f.qty || 1), 0);
+      if (discs < 2) tracks.forEach((t, i) => { t.pos = String(i + 1); });
+      else if (letters.length === discs) tracks.forEach((t) => { const p = t.pos.trim(); t.disc = letters.indexOf(p[0].toUpperCase()) + 1; t.pos = p.slice(1) || '1'; });
     }
 
     // 1) trailing dot and media prefix
@@ -1974,6 +1986,7 @@
     }
     // 1c) vinyl with numeric-only positions (source error): tracks split in half per side, A/B/C/D… for several discs
     let oddSides = false;
+    const skipped = []; // "A3 → A2"
     // sides given by the headings ("This Side", "Side Two") or written in the positions ("This 1", "That 2"): they become A1, A2, B1...
     if (SIDED_FMT.test(D.formatName)) {
       const wp = tracks.map((t) => t.pos.match(/^(\p{L}{3,})(?:\s+side)?\s*[-.]?\s*(\d*)$/iu));
@@ -2035,6 +2048,12 @@
       side.forEach((v) => { perSide[v.s] = (perSide[v.s] || 0) + 1; });
       // on a side with several tracks, the one without a number is the first ("B" -> "B1")
       side.forEach((v) => { if (perSide[v.s] > 1 && !v.n && !v.r) v.n = '1'; });
+      // the number is the place of the song on the side: "A1, A3" without A2 -> A1, A2, with a note (wiki "Standards for track listings" §1)
+      order.forEach((x) => {
+        const list = [...side.values()].filter((v) => v.s === x), n = list.map((v) => +v.n);
+        if (list.some((v) => !v.n || v.r) || n.some((y, i) => i && y <= n[i - 1]) || n[n.length - 1] - n[0] < n.length) return;
+        list.forEach((v, i) => { if (+v.n !== n[0] + i) skipped.push(letter[x] + v.n + ' → ' + letter[x] + (n[0] + i)); v.n = String(n[0] + i); });
+      });
       side.forEach((v, t) => {
         const L = letter[v.s];
         t.pos = perSide[v.s] === 1 && !v.r ? L : L + (v.n ? String(+v.n) : '') + v.r;
@@ -2044,6 +2063,9 @@
 
     // 4) leading zeros
     tracks.forEach((t) => { if (!sideAll.has(t) && /^0+\d/.test(t.pos)) t.pos = t.pos.replace(/^0+(?=\d)/, ''); });
+
+    // song hidden before track 1 of a CD: "0" -> "-1" (wiki "Standards for track listings")
+    if (/^(?:CDr?|SACD|HDCD)$/.test(D.formatName)) tracks.forEach((t, i) => { if (t.pos === '0' && !t.disc && (tracks[i + 1] || {}).pos === '1') t.pos = '-1'; });
 
     // 5) final numbering and media lines
     let media = [...new Set(tracks.map((t) => t.media).filter(Boolean))];
@@ -2086,11 +2108,11 @@
         else if (!r.sided && discsOf[r.media].size > 1) r.pos = (r.disc || 1) + '.' + r.pos;
         out.push(r); trailingHeads = 0;
       });
-      return { rows: out, oddSides };
+      return { rows: out, oddSides, skipped };
     }
     const discs = new Set(tracks.filter((t) => t.disc).map((t) => t.disc));
     tracks.forEach((t) => { if (t.disc && discs.size > 1) t.pos = t.disc + '.' + t.pos; });
-    return { rows, oddSides };
+    return { rows, oddSides, skipped };
   }
 
   // tracks written in a credit ("A1 to B3, B5", "2-4", "Side A") -> rows with those source positions; ok = all found
@@ -2431,7 +2453,7 @@
     nl: 'Nederland|Holland|Amsterdam|Rotterdam|Den Haag|Scheveningen|Utrecht|Eindhoven|Groningen|Maastricht|Nijmegen|Arnhem|Haarlem|Delft|Breda|Tilburg|Brabant|Limburg|Friesland|Zeeland|Texel|Maas|Waal|Rijn|Schelde|Donau|Venus|Mars|Jupiter|Saturnus|België|Vlaanderen|Antwerpen|Brussel|Gent|Brugge|Leuven|Oostende|Duitsland|Berlijn|Parijs|Frankrijk|Londen|Engeland|Spanje|Italië|Rome|Europa|Afrika|Amerika|Azië|Rusland|Moskou|Suriname|Paramaribo|Curaçao|Aruba|Indonesië|Jezus|Sinterklaas|Kerstmis|Johanna|Annie|Willem|Hendrik|Maria|Marie|Pieter'.split('|'),
     de: 'Wiener|Berliner|Hamburger|Münchner|Kölner|Frankfurter|Leipziger|Dresdner|Pariser|Londoner|Schweizer|Deutschland|Berlin|Hamburg|München|Köln|Frankfurt|Leipzig|Dresden|Düsseldorf|Stuttgart|Kreuzberg|Österreich|Wien|Salzburg|Schweiz|Zürich|Basel|Europa|Afrika|Amerika|Asien|Italien|Rom|Venedig|Spanien|Frankreich|Paris|London|England|Russland|Moskau|Prag|Tokio|Japan|China|Gott|Jesus|Weihnachten|Maria|Anna|Peter|Hans|Lili Marleen'.split('|'),
     other: 'København|Danmark|Norge|Bergen|Sverige|Stockholm|Göteborg|Malmö|Suomi|Helsinki|Ísland|Reykjavík|Polska|Warszawa|Kraków|Gdańsk|Wisła|Česko|Praha|Brno|Vltava|Slovensko|Bratislava|Dunaj|Magyarország|Duna|România|București|Hrvatska|Zagreb|Srbija|Beograd|Bosna|Slovenija|Ljubljana|Catalunya|València|Mallorca|Euskal Herria|Euskadi|Bilbo|Donostia|Éire|Éireann|Alba|Eesti|Tallinn|Latvija|Rīga|Lietuva|Vilnius|Shqipëria|Kosova|Tirana|Cymru|Caerdydd|Jesus|Jezus|Kristus|Europa'.split('|'),
-    all: 'Café del Mar|Cafe del Mar|Tour de France|Cirque du Soleil|Santa Claus|Big Bang|Rolls Royce|Taj Mahal|New York|Los Angeles|San Francisco|San Diego|Santa Monica|Santa Fe|Buenos Aires|Rio de Janeiro|Hong Kong|Tel Aviv|Las Vegas|New Orleans|Berlin|Tokyo|Istanbul|Madrid|Barcelona|Amsterdam|Chicago|Detroit|Memphis|Manhattan|Brooklyn|Harlem|Hollywood|Broadway|California|Texas|Miami|Boston|Philadelphia|Kingston|Jamaica|Cuba|Casablanca|Marrakech|Dakar|Congo|Angola|Vietnam|Shanghai|Bangkok|Ibiza|Kinshasa|Lagos|Kyoto|Osaka|Hiroshima|Nagasaki|Sarajevo|Budapest|Bahia|Copacabana|Ipanema|Caracas|Bogotá|Montevideo|Babylon|Zanzibar|Leonardo da Vinci|Da Vinci|Vasco da Gama|Cristoforo Colombo|Dante Alighieri|Giordano Bruno|Galileo Galilei|Marco Polo|Giulio Cesare|Joan Miró|Che Guevara|Fidel Castro|Ho Chi Minh|Nelson Mandela|Martin Luther King|Malcolm X|Rosa Parks|Rosa Luxemburg|Frida Kahlo|Salvador Dalí|Pablo Picasso|Pablo Neruda|Andy Warhol|Marilyn Monroe|James Dean|Marlon Brando|Brigitte Bardot|Greta Garbo|Charlie Chaplin|Bruce Lee|Elvis Presley|Jimi Hendrix|John Lennon|Bob Dylan|Bob Marley|Johnny Cash|Frank Sinatra|Kurt Cobain|David Bowie|Lou Reed|Jim Morrison|Janis Joplin|Miles Davis|John Coltrane|Charlie Parker|Billie Holiday|Chet Baker|Kim Wilde|Jack Kerouac|Arthur Rimbaud|King Kong|Peter Pan|Robin Hood|Sherlock Holmes|Don Giovanni|Don Chisciotte|Don Quijote|Mona Lisa|Coca Cola|Coca-Cola|Rolls-Royce|Ford Mustang|Alfa Romeo|Los Feliz|Sand Creek|Paris|London|Roma|Milano|Napoli|Venezia|Firenze|Torino|Palermo|Bologna|Genova|Bari|Europa|America|Africa|Mexico|Maria|Lola'.split('|')
+    all: 'Café del Mar|Cafe del Mar|Tour de France|Cirque du Soleil|Santa Claus|Big Bang|Rolls Royce|Taj Mahal|New York|Los Angeles|San Francisco|San Diego|Santa Monica|Santa Fe|Buenos Aires|Rio de Janeiro|Hong Kong|Tel Aviv|Las Vegas|New Orleans|Berlin|Tokyo|Istanbul|Madrid|Barcelona|Amsterdam|Chicago|Detroit|Memphis|Manhattan|Brooklyn|Harlem|Hollywood|Broadway|California|Texas|Miami|Boston|Philadelphia|Kingston|Jamaica|Cuba|Casablanca|Marrakech|Dakar|Congo|Angola|Vietnam|Shanghai|Bangkok|Ibiza|Kinshasa|Lagos|Kyoto|Osaka|Hiroshima|Nagasaki|Sarajevo|Budapest|Bahia|Copacabana|Ipanema|Caracas|Bogotá|Montevideo|Babylon|Zanzibar|Leonardo da Vinci|Da Vinci|Vasco da Gama|Cristoforo Colombo|Dante Alighieri|Giordano Bruno|Galileo Galilei|Marco Polo|Giulio Cesare|Joan Miró|Che Guevara|Fidel Castro|Ho Chi Minh|Nelson Mandela|Martin Luther King|Malcolm X|Rosa Parks|Rosa Luxemburg|Frida Kahlo|Salvador Dalí|Pablo Picasso|Pablo Neruda|Andy Warhol|Marilyn Monroe|James Dean|Marlon Brando|Brigitte Bardot|Greta Garbo|Charlie Chaplin|Bruce Lee|Lana Del Rey|Benicio del Toro|Guillermo del Toro|Vanessa del Rio|Simon Le Bon|Pepe Le Pew|Jake La Motta|Danny La Rue|Kim Il Sung|Kim Jong Il|Elvis Presley|Jimi Hendrix|John Lennon|Bob Dylan|Bob Marley|Johnny Cash|Frank Sinatra|Kurt Cobain|David Bowie|Lou Reed|Jim Morrison|Janis Joplin|Miles Davis|John Coltrane|Charlie Parker|Billie Holiday|Chet Baker|Kim Wilde|Jack Kerouac|Arthur Rimbaud|King Kong|Peter Pan|Robin Hood|Sherlock Holmes|Don Giovanni|Don Chisciotte|Don Quijote|Mona Lisa|Coca Cola|Coca-Cola|Rolls-Royce|Ford Mustang|Alfa Romeo|Los Feliz|Sand Creek|Paris|London|Roma|Milano|Napoli|Venezia|Firenze|Torino|Palermo|Bologna|Genova|Bari|Europa|America|Africa|Mexico|Maria|Lola'.split('|')
   };
 
   // names of several words, the same in every language: they do not tell the language of the title and keep their spelling in English too ("Café del
@@ -2792,7 +2814,7 @@
       .replace(/(^|[^\p{L}'])\p{L}(?:[\s.-]+\p{L}){2,}(?=$|[^\p{L}'])/gu, '$1 ')
       .replace(/(^|[^\p{L}'])\p{L}\s*&\s*\p{L}(?=$|[^\p{L}'])/gu, '$1 ')
       .replace(/(^|[^\p{L}'-])\p{L}{1,5}(?:-\p{L}{1,5}){2,}(?=$|[^\p{L}'-])/gu, '$1 ')
-      .replace(/(^|[^\p{L}'])(?:(?:da|de|do|di|du|la|li|na|ta|ba|sha|dum|doo|dee|hey|oh|ooh|ah|uh|yeah)(?:[\s,-]+|$)){3,}/gu, '$1 ').replace(/^\s*(?:da|ta|la|na|ba)\s(?:da|ta|la|na|ba)\s*$/, ' ')
+      .replace(/(^|[^\p{L}'])(?:(?:da|de|do|di|du|la|li|na|ta|ba|ob|sha|dum|doo|dee|hey|oh|ooh|ah|uh|yeah)(?:[\s,-]+|$)){3,}/gu, '$1 ').replace(/^\s*(?:da|ta|la|na|ba)\s(?:da|ta|la|na|ba)\s*$/, ' ')
       .replace(/(^|[^\p{L}'])(\p{L}{1,3})(?:[\s,-]+\2)+(?=$|[^\p{L}'])/gu, '$1 ')
       .replace(/\bnon[\s-]stop\b/g, 'nonstop').replace(/\b(?:sea )?lo que sea\b/g, 'lo que') // "Sea Lo Que Sea"
       .replace(/(^|\s)\p{L}-(?=\p{L})/gu, '$1') // "E-Pro", "X-Ray"
@@ -2989,6 +3011,22 @@
     return hit.length === 1 ? hit[0] : '';
   }
 
+  // a foreign article between two words is enough, when no English word comes before it ("Meet El Presidente") and at most one comes after; "Ooh La
+  // Fever", "Eggs a La Mode", "Van Der Graaf", "Dirty LA Nights", "Hector La Rocca - Drive" (artist and title) and the names around "vs." stay
+  const ARTICLES = new Map(Object.entries({ xx: 'la le les del una dos das', es: 'el los las', fr: 'des du une', it: 'il gli della dello delle degli', pt: 'uma', de: 'der und ein eine einen' }).flatMap(([k, v]) => v.split(' ').map((w) => [w, k])));
+  const ARTICLE_RE = new RegExp("(?<![\\p{L}'])([\\p{L}']+) +(" + [...ARTICLES.keys()].join('|') + ')(?= +(\\p{L}+))', 'u');
+  const NO_ARTICLE = /^(?:a|à|van|von|dj|mc|remix|mix|edit|o+h*|u+h+|a+h+|e+h+|hey|sha|cha|tra|fa|na|ba|da|do|di|ra|ta|ya|yeah)$/; // words after which it is not an article
+  const NOT_PHRASE = /(?<!\p{L})(?:the|of|and|my|your|you|for|with|from|by|at|to|is|are|we|our|this|that|vs|versus|presents?|presenta|pres|feat|ft)(?!\p{L})/u;
+
+  function innerArticle(text) {
+    const x = ARTICLE_RE.test(text.toLowerCase()) ? langText(text) : '', m = x.match(ARTICLE_RE);
+    if (!m || NO_ARTICLE.test(m[1]) || NOT_PHRASE.test(x) || /\s[-–]\s/.test(x) || /[,&]/.test(x.slice(0, m.index)) || (/\p{Ll}/u.test(text) && new RegExp('(?<!\\p{L})' + m[2].toUpperCase() + '(?!\\p{L})', 'u').test(text))) return '';
+    const english = (w) => langsOf(w).join() === 'en', short = (w) => !langsOf(w).length && SHORT_WORDS.has(w), words = (y) => y.replace(/'/g, '').split(/[^\p{L}]+/u).filter(Boolean);
+    if (words(x.slice(0, m.index) + m[1]).some(english) || words(x).filter((w) => english(w) || short(w)).length > 1) return '';
+    // between two unknown words, "le" and "du" are nearly always part of a name
+    return /^(?:le|du)$/.test(m[2]) && ![m[1], m[3]].some((w) => langsOf(w).length || GUEST_WORDS.has(w)) ? '' : /^(?:des|das)$/.test(m[2]) && countryLangs().includes('de') ? 'de' : ARTICLES.get(m[2]);
+  }
+
   // language of the record and whether it is reliable: at least 3 titles recognized for that language, or strong hints
   function releaseLangInfo() {
     const lang = guessReleaseLang();
@@ -3044,7 +3082,9 @@
       return { m: 'sent', lang: ['en', 'unknown'].includes(lo) ? (['en', 'unknown'].includes(C.lang) ? '' : C.lang) : lo };
     }
     let lt = detectLang(str, true);
-    if (lt === 'unknown' || (C.sure && detectLangStrong(str) === 'unknown')) {
+    const article = /^(?:en|unknown)$/.test(lt) && /^(?:en|unknown|xx|it|es|fr|pt)$/.test(C.lang) ? innerArticle(str) : '';
+    if (article) lt = article;
+    else if (lt === 'unknown' || (C.sure && detectLangStrong(str) === 'unknown')) {
       // a single hint: it counts when clear-cut, when English, or when other titles of the record are in that language; otherwise the language of the
       // record decides
       const H = langHint(str), sure = sureLang(str, H), non = Object.keys(H.non);
@@ -3369,8 +3409,9 @@
 
   function fixPositions(res) {
     extraContents(res);
-    const { rows, oddSides } = normPositions(res.tracks);
+    const { rows, oddSides, skipped } = normPositions(res.tracks);
     res.tracks = rows;
+    if (skipped.length) res.warn.push('Numbers skipped on the source: ' + skipped.join(', ') + '. If a track is missing instead, add it.');
     if (oddSides) res.warn.push('Sides estimated (odd track count, side A has one more): check on the record.');
   }
 
@@ -3489,7 +3530,7 @@
       }
       if (isTrack && shortCaps(str)) return str;
       // parts in different languages, each with its own rules
-      const parts = str.split(/(\s*[()\[\]]\s*|\s+[/-]\s+)/), langs = parts.map((p, i) => (i % 2 || VERSION_IN.test(p) ? '' : isNameList(p) ? 'en' : partLang(p))).filter(Boolean);
+      const parts = str.split(/(\s*[()\[\]]\s*|\s+[/-]\s+)/), langs = parts.map((p, i) => (i % 2 || VERSION_IN.test(p) ? '' : isNameList(p) ? 'en' : partLang(p) || (!i && !/[-–]/.test(parts[1]) && innerArticle(p)))).filter(Boolean);
       if (C.auto && langs.includes('en') && langs.some((l) => l !== 'en')) return parts.map((p, i) => (i % 2 || !/\p{L}/u.test(p) ? p : fix(p, C, isTrack))).join('');
       const { m, lang } = capsModeFor(str, C);
       if (m !== 'keep') str = calmCaps(str, m === 'de' ? 'de' : lang || 'en', loudNames, odd);
@@ -4439,7 +4480,7 @@
     try { t = replaceTrackArtist(name, code, rymName); c = linkCredits(name, code, rymName); } finally { linking = false; }
     const filed = fileArtist(name, code, rymName);
     decorateTracks();
-    if (t || c || filed) toast('Linked: ' + name + ' → ' + code + ' (' + t + ' tracks, ' + c + ' credits' + (filed ? ', File under' : '') + ')' + more);
+    if (t || c || filed) toast('Linked: ' + name + ' → ' + code + ' (' + t + (t === 1 ? ' track, ' : ' tracks, ') + c + (c === 1 ? ' credit' : ' credits') + (filed ? ', File under' : '') + ')' + more);
     return t + c;
   }
 
