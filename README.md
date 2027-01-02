@@ -93,20 +93,22 @@ The script only reads the release you paste, from its source. The Discogs token 
 ## Changelog
 
 **1.2.1**
-- One button: paste the link on Rym and press **Fill form**. No more buttons on the source pages, and the panel starts clean at every reload.
-- Pick an artist once with 🔍: it is linked in the whole tracklist and in the credits, and remembered for the next releases.
-- Guests, remixers, editors and producers are taken from the titles and go in the credits.
-- A record by 2-4 artists is a split, a collaboration, or "Neither / not applicable", never Various Artists. On splits, 🔍 also fills "File under".
-- 2-3 songs with no main track are an EP. Label samplers are not additional releases.
-- Untitled releases get the name of the artist, unknown tracks become `[untitled]`, and a missing catalog number is `n/a`.
-- Tracklists: sets like LP + CD, disc titles, 8-track tapes, enhanced CDs, bonus and hidden tracks.
-- Capitals title by title, by language: names, acronyms, words in all capitals, lost accents.
-- Bandcamp is always Lossless Digital, and the credits written on the page are read.
-- Discogs works also when its API refuses the request.
-- Every rule was checked again on the Rym wiki.
+- One button: paste the link on Rym and press **Fill form**.
+- Pick an artist once with 🔍: linked everywhere, and remembered.
+- 2-4 artists are a split or a collaboration, never Various Artists.
+- Guests, remixers and producers from the titles go in the credits.
+- Sets like LP + CD, disc titles, 8-track tapes, bonus tracks.
+- Better capitals: language title by title, names, acronyms, accents.
+- All the rules checked again on the Rym wiki.
 
 **1.2.0**
-- MusicBrainz, Apple Music and Deezer, classical music, media links.
+- New sources: MusicBrainz, Apple Music and Deezer.
+- Import from a link, no need to open the source.
+- Classical music: "File under", work headers and links.
+- Media links inserted from a small panel.
+- Original covers in full size, from every source.
+- Separate capitals for the title and the tracklist.
+- Fixes for splits, collaborations, remixes and vinyl sides.
 
 ## Feedback
 
