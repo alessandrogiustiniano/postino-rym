@@ -4290,6 +4290,7 @@
   const links = new Map(); // name -> { code, rymName }
   let pendingLink = null, creditObs = null, linking = false;
   let pendingTrack = null, decorating = false, trackObs = null;
+  let lastPick = { code: '', until: 0 }; // last artist picked to link, and until when another click on them is a duplicate
   let lastT = null, bareTitles = new Set(); // tracklist written by the script, and its titles without an artist in front
   const isCodeTok = (p) => /^\[Artist\d+(,[^\]]*)?\]$/.test(String(p || '').trim());
   const codeId = (code) => (String(code).match(/\d+/) || [''])[0];
@@ -4428,8 +4429,9 @@
     return true;
   }
 
-  function linkEverywhere(name, code, rymName) {
-    if (!name || !/^\[Artist\d+\]$/.test(code)) return;
+  // returns how many entries it linked
+  function linkEverywhere(name, code, rymName, more = '') {
+    if (!name || !/^\[Artist\d+\]$/.test(code)) return 0;
     links.set(nameKey(name), { name, code, rymName });
     remember(name, code, rymName);
     let t = 0, c = 0;
@@ -4437,7 +4439,8 @@
     try { t = replaceTrackArtist(name, code, rymName); c = linkCredits(name, code, rymName); } finally { linking = false; }
     const filed = fileArtist(name, code, rymName);
     decorateTracks();
-    if (t || c || filed) toast('Linked: ' + name + ' → ' + code + ' (' + t + ' tracks, ' + c + ' credits' + (filed ? ', File under' : '') + ')');
+    if (t || c || filed) toast('Linked: ' + name + ' → ' + code + ' (' + t + ' tracks, ' + c + ' credits' + (filed ? ', File under' : '') + ')' + more);
+    return t + c;
   }
 
   // artist already linked (picked before, or in "File under")
@@ -4575,6 +4578,17 @@
     });
   }
 
+  // artists still in plain text in the tracklist: [field, name]
+  function plainTrackArtists() {
+    // page just opened: every row starts with the artist only in V/A and splits
+    const cat = radioVal('category');
+    if (!D && cat !== 'va' && (cat !== 'multi' || radioVal('collab_type') === 'collab' || filedArtists().length < 2)) return [];
+    return [...document.querySelectorAll('input[id^="track_track_title"]')].flatMap((el) => {
+      const m = isHeadRow(el) ? null : leadOf(el.value); // headings ("[b]Love & Liberty - A Cantata[/b]"): no magnifier
+      return m ? splitArtists(m[1]).filter((p, i) => i % 2 === 0 && p.trim() && !isCodeTok(p)).map((p) => [el, p.trim()]) : [];
+    });
+  }
+
   // 🔍 next to every artist still in plain text in the tracklist (Simple view), and in the credits
   function decorateTracks() {
     if (decorating) return;
@@ -4583,25 +4597,26 @@
       decorateCredits();
       document.querySelectorAll('.postino_lens').forEach((x) => { if (!x.closest('#creditsx')) x.remove(); });
       if (D && D.classical) { decorateWorks(); return; }
-      // page just opened: every row starts with the artist only in V/A and splits
-      const cat = radioVal('category');
-      if (!D && cat !== 'va' && (cat !== 'multi' || radioVal('collab_type') === 'collab' || filedArtists().length < 2)) return;
-      document.querySelectorAll('input[id^="track_track_title"]').forEach((el) => {
-        // headings ("[b]Love & Liberty - A Cantata[/b]"): no magnifier
-        if (isHeadRow(el)) return;
-        const m = leadOf(el.value);
-        if (!m) return;
-        splitArtists(m[1]).filter((p, i) => i % 2 === 0 && p.trim() && !isCodeTok(p)).forEach((name) => {
-          const who = name.trim();
-          el.parentNode.appendChild(lens('Search ' + who + ' and link it in tracklist and credits', () => {
-            pendingTrack = who; pendingLink = null;
-            watchCreditLinks();
-            searchCredit(who);
-            toast('Pick "' + who + '" in the credits search on the right');
-          }));
-        });
+      plainTrackArtists().forEach(([el, who]) => {
+        el.parentNode.appendChild(lens('Search ' + who + ' and link it in tracklist and credits', () => {
+          pendingTrack = who; pendingLink = null;
+          watchCreditLinks();
+          searchCredit(who);
+          toast('Pick "' + who + '" in the credits search on the right');
+        }));
       });
     } finally { decorating = false; }
+  }
+
+  // picked from the credits search only to get the code, then typed by hand in the tracklist: without a role it is not a credit
+  function dropPicked(text) {
+    const ids = [...String(text).matchAll(/\[Artist(\d+)/g)].map((m) => m[1]);
+    document.querySelectorAll('#creditsx li[data-postino-picked]').forEach((li) => {
+      const n = +li.id.replace(/\D+/g, ''), v = (k) => ((creditEl(k, n) || {}).value || '').trim();
+      if (!ids.includes(codeId(v('artist'))) || v('roles') || v('tracks')) return;
+      try { W.deleteCredit(n); } catch (e) { return; }
+      toast('Removed from the credits: it was only for the tracklist');
+    });
   }
 
   function watchTracks() {
@@ -4623,6 +4638,7 @@
       if (linking || !was.has(e.target) || (D && D.classical)) return;
       const a = (leadOf(was.get(e.target)) || [])[1], b = (leadOf(e.target.value) || [])[1];
       was.set(e.target, e.target.value);
+      if (b && a !== b) dropPicked(b);
       if (!a || !b || a === b) return;
       if (isCodeTok(b)) { typedCode(a, b); return; }
       const p = splitArtists(a), q = splitArtists(b);
@@ -4644,25 +4660,35 @@
         const a = creditEl('artist', n);
         if (!a || !/^\[Artist\d+\]$/.test(a.value.trim())) return;
         li.dataset.postino = '1';
-        const code = a.value.trim();
-        const forTrack = pendingTrack, forLine = pendingLink;
+        const code = a.value.trim(), line = pendingLink == null ? null : creditEl('artist', pendingLink);
+        // a 🔍 opened on a name linked in the meantime does not count any more
+        const forTrack = pendingTrack != null && plainTrackArtists().some(([, x]) => sameName(x, pendingTrack)) ? pendingTrack : null;
+        const forLine = line && line.value.trim() && !isCodeTok(line.value) ? pendingLink : null;
         pendingTrack = null; pendingLink = null;
+        // whoever is picked to link is not one more credit: the line added by Rym is removed, and so is the one of a second click on the result
+        const drop = (ms) => {
+          lastPick = { code, until: Math.max(lastPick.code === code ? lastPick.until : 0, Date.now() + ms) };
+          try { W.deleteCredit(n); } catch (e) { /* - */ }
+        };
+        if (forTrack == null && forLine == null && code === lastPick.code && Date.now() < lastPick.until) { drop(1000); return; }
         // Rym name from the credit preview (it may arrive a moment later): if different, "[ArtistNNN,Printed name]"
         let tries = 0;
         const done = () => {
           const pv = document.getElementById('credits_artist_' + n + '_preview');
-          const rymName = pv ? pv.textContent.trim() : '';
+          const rymName = pv ? pv.textContent.trim() : '', text = forLine == null ? null : creditEl('artist', forLine);
           if (pv && !rymName && tries++ < 8) { setTimeout(done, 200); return; }
           if (forTrack != null) {
-            // 🔍 in the tracklist: the picked result is not one more credit
-            try { W.deleteCredit(n); } catch (e) { /* - */ }
+            drop(4000);
             linkEverywhere(forTrack, code, rymName);
-          } else if (forLine != null && creditEl('artist', forLine)) {
-            const who = creditEl('artist', forLine).value.trim();
-            try { W.deleteCredit(n); } catch (e) { /* - */ }
-            if (isCodeTok(who)) return;
-            linkEverywhere(who, code, rymName);
-          } else if (rymName && D) linkEverywhere(rymName, code, rymName); // credit added by hand
+          } else if (text) {
+            const who = text.value.trim();
+            drop(4000);
+            if (!isCodeTok(who)) linkEverywhere(who, code, rymName);
+          } else if (rymName && (D || plainTrackArtists().some(([, x]) => sameName(x, rymName)))) {
+            // picked from the search without 🔍: if it linked something it was for that, otherwise it is a credit
+            if (linkEverywhere(rymName, code, rymName, '. If you want a credit too, pick it again')) drop(1000);
+            else li.dataset.postinoPicked = '1';
+          } else li.dataset.postinoPicked = '1';
         };
         done();
       });
